@@ -1,0 +1,8 @@
+[package]
+name = "silicon"
+version = "0.1.0"
+edition = "2024"
+description = "A RISC-V RV64 emulator in Rust with a reference interpreter, a JIT to x86-64 and its own tiny kernel"
+license = "MIT"
+
+[dependencies]

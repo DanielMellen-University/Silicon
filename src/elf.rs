@@ -147,4 +147,22 @@ pub(crate) mod tests {
         bytes[68] = 4;
         assert!(matches!(load_elf(&bytes, 64), Err(ElfError::InvalidEntry)));
     }
+
+    #[test]
+    fn rejects_overlapping_load_segments_and_out_of_file_header_tables() {
+        let source = elf(&[0x0010_0073]);
+        let mut both = source[..120].to_vec();
+        both[56..58].copy_from_slice(&2_u16.to_le_bytes());
+        both[72..80].copy_from_slice(&176_u64.to_le_bytes());
+        both.extend_from_within(64..120);
+        both.extend_from_slice(&source[120..]);
+        assert!(matches!(load_elf(&both, 64), Err(ElfError::InvalidSegment)));
+
+        let mut invalid_table = source;
+        invalid_table[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            load_elf(&invalid_table, 64),
+            Err(ElfError::Truncated)
+        ));
+    }
 }

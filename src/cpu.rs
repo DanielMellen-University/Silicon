@@ -1,3 +1,5 @@
+mod alu;
+
 use crate::memory::{Memory, MemoryError};
 
 /// Stop conditions of the unprivileged reference interpreter.
@@ -58,6 +60,14 @@ impl Cpu {
         let imm_i = sx(instruction >> 20, 12);
         let mut next = pc.wrapping_add(4);
         let write = match instruction & 0x7f {
+            0x13 | 0x1b => Some(
+                alu::immediate(instruction, x, imm_i, instruction & 0x7f == 0x1b)
+                    .ok_or(Trap::IllegalInstruction(instruction))?,
+            ),
+            0x33 | 0x3b => Some(
+                alu::registers(instruction, x, y, instruction & 0x7f == 0x3b)
+                    .ok_or(Trap::IllegalInstruction(instruction))?,
+            ),
             0x37 => Some(sx(instruction & 0xffff_f000, 32)),
             0x17 => Some(pc.wrapping_add(sx(instruction & 0xffff_f000, 32))),
             0x6f => {

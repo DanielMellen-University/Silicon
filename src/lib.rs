@@ -1,7 +1,21 @@
 //! Silicon is a RISC-V RV64 emulator written in Rust.
 //!
-//! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
-//! `BACKLOG.md` for the plan.
+//! The reference CPU runs unprivileged RV64I and M instructions against
+//! checked flat RAM. Use [`cpu::Cpu::from_elf`] for static ELF executables.
+//!
+//! ```
+//! use silicon::cpu::Cpu;
+//!
+//! let mut cpu = Cpu::new(64, 0);
+//! cpu.memory.write(0, &0x02a0_0093_u32.to_le_bytes()).unwrap(); // addi x1, x0, 42
+//! cpu.step().unwrap();
+//! assert_eq!(cpu.reg(1), 42);
+//! assert_eq!(cpu.pc(), 4);
+//! ```
+
+pub mod cpu;
+pub mod elf;
+pub mod memory;
 
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {

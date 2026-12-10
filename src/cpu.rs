@@ -268,4 +268,34 @@ mod tests {
         assert_eq!(cpu.reg(4), 42);
         assert_eq!(cpu.memory.read(64, 8).unwrap(), &42_u64.to_le_bytes());
     }
+
+    #[test]
+    fn branch_conditions_differ_for_signed_and_unsigned_and_use_backward_offsets() {
+        let mut cpu = Cpu::new(16, 8);
+        cpu.set_reg(1, u64::MAX);
+        let branch = |f3: u32| 0xfe00_8ce3_u32 | f3 << 12; // x1, x0, -8.
+        cpu.memory.write(8, &branch(6).to_le_bytes()).unwrap();
+        cpu.step().unwrap(); // BLTU: -1 as unsigned is not below zero.
+        assert_eq!(cpu.pc(), 12);
+        cpu.pc = 8;
+        cpu.memory.write(8, &branch(4).to_le_bytes()).unwrap();
+        cpu.step().unwrap(); // BLT: -1 as signed is below zero.
+        assert_eq!(cpu.pc(), 0);
+    }
+
+    #[test]
+    fn reserved_encodings_and_ecall_leave_pc_and_registers_untouched() {
+        let mut cpu = Cpu::new(8, 0);
+        cpu.set_reg(1, 99);
+        for (instruction, expected) in [
+            (0x0200_909b_u32, Trap::IllegalInstruction(0x0200_909b)), // SLLIW with shamt 32.
+            (0x0000_100f, Trap::IllegalInstruction(0x0000_100f)),     // FENCE.I not in base I.
+            (0x0000_0073, Trap::EnvironmentCall),
+        ] {
+            cpu.memory.write(0, &instruction.to_le_bytes()).unwrap();
+            assert_eq!(cpu.step(), Err(expected));
+            assert_eq!(cpu.pc(), 0);
+            assert_eq!(cpu.reg(1), 99);
+        }
+    }
 }

@@ -7,6 +7,7 @@ use crate::memory::{Memory, MemoryError};
 pub enum Trap {
     Memory(MemoryError),
     MisalignedInstruction(u64),
+    MisalignedData { address: u64, size: usize },
     IllegalInstruction(u32),
     EnvironmentCall,
     Breakpoint,
@@ -68,6 +69,34 @@ impl Cpu {
                 alu::registers(instruction, x, y, instruction & 0x7f == 0x3b)
                     .ok_or(Trap::IllegalInstruction(instruction))?,
             ),
+            0x03 => {
+                let size = match f3 {
+                    0 | 4 => 1,
+                    1 | 5 => 2,
+                    2 | 6 => 4,
+                    3 => 8,
+                    _ => return Err(Trap::IllegalInstruction(instruction)),
+                };
+                let address = x.wrapping_add(imm_i);
+                check_data(address, size)?;
+                let mut bytes = [0; 8];
+                bytes[..size].copy_from_slice(self.memory.read(address, size)?);
+                let raw = u64::from_le_bytes(bytes);
+                let shift = (8 - size) * 8;
+                Some(if f3 < 4 {
+                    (((raw << shift) as i64) >> shift) as u64
+                } else {
+                    raw
+                })
+            }
+            0x23 if f3 < 4 => {
+                let size = 1_usize << f3;
+                let offset = sx(((instruction >> 25) << 5) | ((instruction >> 7) & 31), 12);
+                let address = x.wrapping_add(offset);
+                check_data(address, size)?;
+                self.memory.write(address, &y.to_le_bytes()[..size])?;
+                None
+            }
             0x37 => Some(sx(instruction & 0xffff_f000, 32)),
             0x17 => Some(pc.wrapping_add(sx(instruction & 0xffff_f000, 32))),
             0x6f => {
@@ -115,6 +144,13 @@ impl Cpu {
         self.pc = next;
         Ok(())
     }
+}
+
+fn check_data(address: u64, size: usize) -> Result<(), Trap> {
+    if address & ((size as u64) - 1) != 0 {
+        return Err(Trap::MisalignedData { address, size });
+    }
+    Ok(())
 }
 
 fn check_pc(pc: u64) -> Result<(), Trap> {
@@ -168,5 +204,33 @@ mod tests {
         assert_eq!(cpu.step(), Err(Trap::MisalignedInstruction(2)));
         assert_eq!(cpu.pc(), 0);
         assert_eq!(cpu.reg(1), 0);
+    }
+
+    #[test]
+    fn data_access_respects_width_signedness_and_alignment() {
+        let mut cpu = Cpu::new(32, 0);
+        cpu.set_reg(1, 24);
+        cpu.set_reg(2, u64::MAX);
+        let words = [0xfe20_9f23_u32, 0xffe0_9183, 0xffe0_d203, 0x0010_b283];
+        for (n, word) in words.iter().enumerate() {
+            cpu.memory
+                .write((n * 4) as u64, &word.to_le_bytes())
+                .unwrap();
+        }
+        for _ in 0..3 {
+            cpu.step().unwrap();
+        }
+        assert_eq!(cpu.memory.read(22, 2).unwrap(), &[255, 255]);
+        assert_eq!(cpu.reg(3), u64::MAX);
+        assert_eq!(cpu.reg(4), 65_535);
+        assert_eq!(
+            cpu.step(),
+            Err(Trap::MisalignedData {
+                address: 25,
+                size: 8
+            })
+        );
+        assert_eq!(cpu.pc(), 12);
+        assert_eq!(cpu.reg(5), 0);
     }
 }

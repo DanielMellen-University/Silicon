@@ -3,6 +3,7 @@
 //! The crate is a skeleton for now. See `DESIGN.md`, `ROADMAP.md` and
 //! `BACKLOG.md` for the plan.
 
+pub mod cpu;
 pub mod memory;
 
 /// Returns the crate version from `Cargo.toml`.

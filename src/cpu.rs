@@ -1,0 +1,162 @@
+use crate::memory::{Memory, MemoryError};
+
+/// Stop conditions of the unprivileged reference interpreter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Trap {
+    Memory(MemoryError),
+    MisalignedInstruction(u64),
+    IllegalInstruction(u32),
+    EnvironmentCall,
+    Breakpoint,
+}
+
+impl From<MemoryError> for Trap {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+/// A single RV64 hart with flat RAM and no devices.
+pub struct Cpu {
+    registers: [u64; 32],
+    pc: u64,
+    pub memory: Memory,
+}
+
+impl Cpu {
+    pub fn new(memory_size: usize, entry: u64) -> Self {
+        Self {
+            registers: [0; 32],
+            pc: entry,
+            memory: Memory::new(memory_size),
+        }
+    }
+
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+
+    pub fn reg(&self, index: usize) -> u64 {
+        self.registers[index]
+    }
+
+    pub fn set_reg(&mut self, index: usize, value: u64) {
+        if index != 0 {
+            self.registers[index] = value;
+        }
+    }
+
+    /// Execute one instruction. On a trap, the PC stays at that instruction.
+    pub fn step(&mut self) -> Result<(), Trap> {
+        let pc = self.pc;
+        check_pc(pc)?;
+        let instruction = u32::from_le_bytes(self.memory.read(pc, 4)?.try_into().unwrap());
+        let rd = ((instruction >> 7) & 31) as usize;
+        let f3 = (instruction >> 12) & 7;
+        let x = self.reg(((instruction >> 15) & 31) as usize);
+        let y = self.reg(((instruction >> 20) & 31) as usize);
+        let imm_i = sx(instruction >> 20, 12);
+        let mut next = pc.wrapping_add(4);
+        let write = match instruction & 0x7f {
+            0x37 => Some(sx(instruction & 0xffff_f000, 32)),
+            0x17 => Some(pc.wrapping_add(sx(instruction & 0xffff_f000, 32))),
+            0x6f => {
+                let offset = ((instruction >> 31) << 20)
+                    | (((instruction >> 12) & 0xff) << 12)
+                    | (((instruction >> 20) & 1) << 11)
+                    | (((instruction >> 21) & 0x3ff) << 1);
+                let link = next;
+                next = pc.wrapping_add(sx(offset, 21));
+                Some(link)
+            }
+            0x67 if f3 == 0 => {
+                let link = next;
+                next = x.wrapping_add(imm_i) & !1;
+                Some(link)
+            }
+            0x63 => {
+                let taken = match f3 {
+                    0 => x == y,
+                    1 => x != y,
+                    4 => (x as i64) < (y as i64),
+                    5 => (x as i64) >= (y as i64),
+                    6 => x < y,
+                    7 => x >= y,
+                    _ => return Err(Trap::IllegalInstruction(instruction)),
+                };
+                if taken {
+                    let offset = ((instruction >> 31) << 12)
+                        | (((instruction >> 7) & 1) << 11)
+                        | (((instruction >> 25) & 63) << 5)
+                        | (((instruction >> 8) & 15) << 1);
+                    next = pc.wrapping_add(sx(offset, 13));
+                }
+                None
+            }
+            0x0f if f3 == 0 => None, // Memory is synchronous in the reference interpreter.
+            0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
+            0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
+            _ => return Err(Trap::IllegalInstruction(instruction)),
+        };
+        check_pc(next)?;
+        if let Some(value) = write {
+            self.set_reg(rd, value);
+        }
+        self.pc = next;
+        Ok(())
+    }
+}
+
+fn check_pc(pc: u64) -> Result<(), Trap> {
+    if pc & 3 != 0 {
+        return Err(Trap::MisalignedInstruction(pc));
+    }
+    Ok(())
+}
+
+fn sx(value: u32, bits: u32) -> u64 {
+    (((value << (32 - bits)) as i32) >> (32 - bits)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branches_jumps_and_sign_extended_upper_immediates() {
+        let mut cpu = Cpu::new(32, 0);
+        for (index, instruction) in [
+            0xffff_f0b7_u32, // lui x1, 0xfffff
+            0x0000_0117,     // auipc x2, 0
+            0x0021_0463,     // beq x2, x2, +8
+            0xffff_ffff,     // skipped
+            0x0080_01ef,     // jal x3, +8
+            0xffff_ffff,     // skipped
+            0x00c1_0267,     // jalr x4, 12(x2)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cpu.memory
+                .write((index * 4) as u64, &instruction.to_le_bytes())
+                .unwrap();
+        }
+        for _ in 0..5 {
+            cpu.step().unwrap();
+        }
+        assert_eq!(cpu.reg(1), (-4096_i64) as u64);
+        assert_eq!(cpu.reg(2), 4);
+        assert_eq!(cpu.reg(3), 20);
+        assert_eq!(cpu.reg(4), 28);
+        assert_eq!(cpu.pc(), 16);
+    }
+
+    #[test]
+    fn a_trapping_jump_does_not_write_the_link_register() {
+        let mut cpu = Cpu::new(8, 0);
+        cpu.memory.write(0, &0x0020_00ef_u32.to_le_bytes()).unwrap(); // jal x1, 2
+        assert_eq!(cpu.step(), Err(Trap::MisalignedInstruction(2)));
+        assert_eq!(cpu.pc(), 0);
+        assert_eq!(cpu.reg(1), 0);
+    }
+}

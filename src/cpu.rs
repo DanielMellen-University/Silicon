@@ -1,6 +1,9 @@
 mod alu;
 
-use crate::memory::{Memory, MemoryError};
+use crate::{
+    elf::{ElfError, load_elf},
+    memory::{Memory, MemoryError},
+};
 
 /// Stop conditions of the unprivileged reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +36,16 @@ impl Cpu {
             pc: entry,
             memory: Memory::new(memory_size),
         }
+    }
+
+    /// Start a hart at the entry of a supported static RV64 executable.
+    pub fn from_elf(bytes: &[u8], memory_size: usize) -> Result<Self, ElfError> {
+        let (memory, pc) = load_elf(bytes, memory_size)?;
+        Ok(Self {
+            registers: [0; 32],
+            pc,
+            memory,
+        })
     }
 
     pub fn pc(&self) -> u64 {
@@ -232,5 +245,27 @@ mod tests {
         );
         assert_eq!(cpu.pc(), 12);
         assert_eq!(cpu.reg(5), 0);
+    }
+
+    #[test]
+    fn executes_a_hand_encoded_elf_through_fetch_decode_and_trap() {
+        let bytes = crate::elf::tests::elf(&[
+            0x0060_0093, // addi x1, x0, 6
+            0x0070_0113, // addi x2, x0, 7
+            0x0220_81b3, // mul x3, x1, x2
+            0x0430_3023, // sd x3, 64(x0)
+            0x0400_3203, // ld x4, 64(x0)
+            0x0012_0013, // addi x0, x4, 1 (discard)
+            0x0010_0073, // ebreak
+        ]);
+        let mut cpu = Cpu::from_elf(&bytes, 96).unwrap();
+        for _ in 0..6 {
+            cpu.step().unwrap();
+        }
+        assert_eq!(cpu.step(), Err(Trap::Breakpoint));
+        assert_eq!(cpu.pc(), 56);
+        assert_eq!(cpu.reg(0), 0);
+        assert_eq!(cpu.reg(4), 42);
+        assert_eq!(cpu.memory.read(64, 8).unwrap(), &42_u64.to_le_bytes());
     }
 }

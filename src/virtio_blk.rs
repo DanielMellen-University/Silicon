@@ -89,15 +89,29 @@ impl std::error::Error for BlkError {}
 pub struct VirtioBlk {
     image: Vec<u8>,
     read_only: bool,
+    device_features_sel: u32,
+    driver_features: u64,
+    driver_features_sel: u32,
+    status: u8,
+    queue_sel: u32,
+    queue_num: u32,
+    queue_ready: bool,
+    queue_desc: u64,
+    queue_avail: u64,
+    queue_used: u64,
+    interrupt_status: u32,
+    last_avail_idx: u16,
+    notify_pending: bool,
+    config_generation: u32,
+    reads: u64,
+    writes: u64,
+    flushes: u64,
 }
 
 impl VirtioBlk {
     /// Create a zeroed disk with `sectors` sectors.
     pub fn new_sectors(sectors: usize) -> Self {
-        Self {
-            image: vec![0; sectors * SECTOR_SIZE],
-            read_only: false,
-        }
+        Self::from_image(vec![0; sectors * SECTOR_SIZE])
     }
 
     /// Create a disk from an existing image. A trailing partial sector is
@@ -110,6 +124,23 @@ impl VirtioBlk {
         Self {
             image,
             read_only: false,
+            device_features_sel: 0,
+            driver_features: 0,
+            driver_features_sel: 0,
+            status: 0,
+            queue_sel: 0,
+            queue_num: 0,
+            queue_ready: false,
+            queue_desc: 0,
+            queue_avail: 0,
+            queue_used: 0,
+            interrupt_status: 0,
+            last_avail_idx: 0,
+            notify_pending: false,
+            config_generation: 0,
+            reads: 0,
+            writes: 0,
+            flushes: 0,
         }
     }
 
@@ -167,6 +198,133 @@ impl VirtioBlk {
         let range = self.sector_range(sector, buf.len())?;
         self.image[range].copy_from_slice(buf);
         Ok(())
+    }
+}
+
+/// Register offsets in the virtio-mmio window.
+pub mod reg {
+    pub const MAGIC_VALUE: u64 = 0x00;
+    pub const VERSION: u64 = 0x04;
+    pub const DEVICE_ID: u64 = 0x08;
+    pub const VENDOR_ID: u64 = 0x0c;
+    pub const DEVICE_FEATURES: u64 = 0x10;
+    pub const DEVICE_FEATURES_SEL: u64 = 0x14;
+    pub const DRIVER_FEATURES: u64 = 0x20;
+    pub const DRIVER_FEATURES_SEL: u64 = 0x24;
+    pub const QUEUE_SEL: u64 = 0x30;
+    pub const QUEUE_NUM_MAX: u64 = 0x34;
+    pub const QUEUE_NUM: u64 = 0x38;
+    pub const QUEUE_READY: u64 = 0x44;
+    pub const QUEUE_NOTIFY: u64 = 0x50;
+    pub const INTERRUPT_STATUS: u64 = 0x60;
+    pub const INTERRUPT_ACK: u64 = 0x64;
+    pub const STATUS: u64 = 0x70;
+    pub const QUEUE_DESC_LOW: u64 = 0x80;
+    pub const QUEUE_DESC_HIGH: u64 = 0x84;
+    pub const QUEUE_AVAIL_LOW: u64 = 0x90;
+    pub const QUEUE_AVAIL_HIGH: u64 = 0x94;
+    pub const QUEUE_USED_LOW: u64 = 0xa0;
+    pub const QUEUE_USED_HIGH: u64 = 0xa4;
+    pub const CONFIG_GENERATION: u64 = 0xfc;
+    pub const CONFIG: u64 = 0x100;
+}
+
+/// Device status bits written by the driver during initialization.
+pub mod status {
+    pub const ACKNOWLEDGE: u8 = 1;
+    pub const DRIVER: u8 = 2;
+    pub const DRIVER_OK: u8 = 4;
+    pub const FEATURES_OK: u8 = 8;
+    pub const FAILED: u8 = 128;
+}
+
+/// Maximum virtqueue size this device accepts.
+pub const QUEUE_NUM_MAX: u32 = 128;
+/// InterruptStatus bit: the used ring has new entries.
+pub const INTERRUPT_USED_RING: u32 = 1;
+/// InterruptStatus bit: config space changed.
+pub const INTERRUPT_CONFIG: u32 = 2;
+
+impl VirtioBlk {
+    /// Feature bits offered to the driver.
+    pub fn device_features(&self) -> u64 {
+        let mut features = FEATURE_BLK_SIZE | FEATURE_FLUSH;
+        if self.read_only {
+            features |= FEATURE_RO;
+        }
+        features
+    }
+
+    /// Features the driver has accepted so far.
+    pub fn driver_features(&self) -> u64 {
+        self.driver_features
+    }
+
+    /// Current device status byte.
+    pub fn status(&self) -> u8 {
+        self.status
+    }
+
+    /// Whether the driver finished initialization (`DRIVER_OK`).
+    pub fn is_driver_ok(&self) -> bool {
+        self.status & status::DRIVER_OK != 0
+    }
+
+    /// Read a 32-bit MMIO register at `offset` from the window base.
+    /// Unimplemented offsets read as zero, per virtio-mmio convention.
+    pub fn read_reg(&self, offset: u64) -> u32 {
+        match offset {
+            reg::MAGIC_VALUE => MAGIC_VALUE,
+            reg::VERSION => VERSION,
+            reg::DEVICE_ID => DEVICE_ID_BLOCK,
+            reg::VENDOR_ID => VENDOR_ID,
+            reg::DEVICE_FEATURES => {
+                let shift = self.device_features_sel * 32;
+                if shift >= 64 {
+                    0
+                } else {
+                    (self.device_features() >> shift) as u32
+                }
+            }
+            reg::QUEUE_NUM_MAX => {
+                if self.queue_sel == 0 {
+                    QUEUE_NUM_MAX
+                } else {
+                    0
+                }
+            }
+            reg::QUEUE_READY => u32::from(self.queue_ready),
+            reg::INTERRUPT_STATUS => self.interrupt_status,
+            reg::STATUS => u32::from(self.status),
+            reg::CONFIG_GENERATION => self.config_generation,
+            // Config space: capacity u64, size_max, seg_max, geometry,
+            // blk_size. Only capacity and blk_size are meaningful here.
+            x if (reg::CONFIG..reg::CONFIG + 0x18).contains(&x) => {
+                self.read_config((x - reg::CONFIG) as usize)
+            }
+            _ => 0,
+        }
+    }
+
+    fn read_config(&self, offset: usize) -> u32 {
+        let capacity = self.capacity_sectors();
+        match offset {
+            0 => capacity as u32,
+            4 => (capacity >> 32) as u32,
+            8 => SECTOR_SIZE as u32,  // size_max: one sector per segment
+            12 => 1,                  // seg_max
+            20 => SECTOR_SIZE as u32, // blk_size
+            _ => 0,
+        }
+    }
+
+    /// Absolute-address read: `addr` inside `[MMIO_BASE, MMIO_BASE +
+    /// MMIO_SIZE)` maps to [`Self::read_reg`], anything else reads zero.
+    pub fn read_mmio(&self, addr: u64) -> u32 {
+        match addr.checked_sub(MMIO_BASE) {
+            Some(offset) if offset < MMIO_SIZE => self.read_reg(offset),
+            _ => 0,
+        }
     }
 }
 
@@ -246,5 +404,39 @@ mod tests {
         let mut buf = [0; SECTOR_SIZE];
         disk.read_sectors(0, &mut buf).unwrap();
         assert_eq!(buf, [7; SECTOR_SIZE]);
+    }
+
+    #[test]
+    fn identity_registers_match_virtio_mmio() {
+        let disk = VirtioBlk::new_sectors(8);
+        assert_eq!(disk.read_reg(reg::MAGIC_VALUE), MAGIC_VALUE);
+        assert_eq!(disk.read_reg(reg::VERSION), 2);
+        assert_eq!(disk.read_reg(reg::DEVICE_ID), DEVICE_ID_BLOCK);
+        assert_eq!(disk.read_reg(reg::VENDOR_ID), VENDOR_ID);
+        assert_eq!(disk.read_reg(0x1f0), 0);
+        assert_eq!(disk.read_mmio(MMIO_BASE), MAGIC_VALUE);
+        assert_eq!(disk.read_mmio(MMIO_BASE - 4), 0);
+        assert_eq!(disk.read_mmio(MMIO_BASE + MMIO_SIZE), 0);
+    }
+
+    #[test]
+    fn config_space_reports_capacity_and_blk_size() {
+        let disk = VirtioBlk::new_sectors(0x1_0000_0002);
+        assert_eq!(disk.read_reg(reg::CONFIG), 2);
+        assert_eq!(disk.read_reg(reg::CONFIG + 4), 1);
+        assert_eq!(disk.read_reg(reg::CONFIG + 20), SECTOR_SIZE as u32);
+    }
+
+    #[test]
+    fn offered_features_include_flush_and_blk_size() {
+        let mut disk = VirtioBlk::new_sectors(1);
+        assert_eq!(disk.device_features() & FEATURE_FLUSH, FEATURE_FLUSH);
+        assert_eq!(disk.device_features() & FEATURE_RO, 0);
+        disk.set_read_only(true);
+        assert_eq!(disk.device_features() & FEATURE_RO, FEATURE_RO);
+        assert_eq!(
+            disk.read_reg(reg::DEVICE_FEATURES) as u64,
+            disk.device_features()
+        );
     }
 }

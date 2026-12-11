@@ -188,6 +188,15 @@ impl Cpu {
                 next = pc;
                 None
             }
+            0x73 if instruction == 0x1020_0073 => {
+                let (mode, pc) = self
+                    .csrs
+                    .sret(self.mode)
+                    .ok_or(Trap::IllegalInstruction(instruction))?;
+                self.mode = mode;
+                next = pc;
+                None
+            }
             0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
                 self.csrs
                     .instruction(self.mode, instruction, x)

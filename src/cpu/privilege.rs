@@ -65,6 +65,23 @@ impl Csrs {
         Some((to, self.mepc))
     }
 
+    pub(super) fn sret(&mut self, mode: Privilege) -> Option<(Privilege, u64)> {
+        if mode == Privilege::User || (mode == Privilege::Supervisor && self.status & TSR != 0) {
+            return None;
+        }
+        let to = if self.status & SPP == 0 {
+            Privilege::User
+        } else {
+            Privilege::Supervisor
+        };
+        let previous = self.status & SPIE != 0;
+        self.status = (self.status & !(SIE | SPP | MPRV)) | SPIE;
+        if previous {
+            self.status |= SIE;
+        }
+        Some((to, self.sepc))
+    }
+
     fn read(&self, number: u32) -> Option<u64> {
         Some(match number {
             0x100 => (self.status & S_FIELDS) | UXL64,
@@ -146,6 +163,23 @@ mod tests {
 
     pub(super) fn word(csr: u32, operation: u32, source: u32, destination: u32) -> u32 {
         csr << 20 | source << 15 | operation << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn returns_restore_the_interrupt_stack_and_clear_effective_privilege() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x300, TSR | SPIE | MPRV).unwrap();
+        csrs.write(0x141, 0x40).unwrap();
+        assert_eq!(csrs.sret(Privilege::Supervisor), None);
+        assert_eq!(csrs.sret(Privilege::Machine), Some((Privilege::User, 0x40)));
+        assert_eq!(csrs.status & (SIE | SPIE | SPP | MPRV), SIE | SPIE);
+        csrs.write(0x300, (1 << 11) | MPIE | MPRV).unwrap();
+        csrs.write(0x341, 0x80).unwrap();
+        assert_eq!(
+            csrs.mret(Privilege::Machine),
+            Some((Privilege::Supervisor, 0x80))
+        );
+        assert_eq!(csrs.status & (MIE | MPIE | MPP | MPRV), MIE | MPIE);
     }
 
     #[test]

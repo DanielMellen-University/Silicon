@@ -30,5 +30,30 @@ build_and_run() {
     cargo run --quiet --example riscv-test -- "$work/test.elf"
 }
 
-build_and_run rv64ui add
-echo "PASS rv64ui/add"
+shopt -s nullglob
+ok=0
+failed=0
+for suite in rv64ui rv64um; do
+    sources=("$upstream/isa/$suite/"*.S)
+    case "$suite" in
+        rv64ui) expected_count=55 ;;
+        rv64um) expected_count=13 ;;
+    esac
+    if (( ${#sources[@]} != expected_count )); then
+        printf '%s: expected %d sources, found %d\n' "$suite" "$expected_count" "${#sources[@]}" >&2
+        exit 2
+    fi
+    for source in "${sources[@]}"; do
+        test=${source##*/}
+        test=${test%.S}
+        if build_and_run "$suite" "$test"; then
+            printf 'PASS %s/%s\n' "$suite" "$test"
+            (( ++ok ))
+        else
+            printf 'FAIL %s/%s\n' "$suite" "$test" >&2
+            (( ++failed ))
+        fi
+    done
+done
+printf 'Passed: %d; failed: %d\n' "$ok" "$failed"
+(( failed == 0 ))

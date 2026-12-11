@@ -1,11 +1,15 @@
 mod alu;
+mod privilege;
+
+use privilege::Csrs;
+pub use privilege::Privilege;
 
 use crate::{
     elf::{ElfError, load_elf},
     memory::{Memory, MemoryError},
 };
 
-/// Stop conditions of the unprivileged reference interpreter.
+/// Synchronous stop conditions reported by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Trap {
     Memory(MemoryError),
@@ -22,10 +26,23 @@ impl From<MemoryError> for Trap {
     }
 }
 
+/// Outcome when the hart handles synchronous exceptions architecturally.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HartStep {
+    Retired,
+    TookException {
+        from: Privilege,
+        to: Privilege,
+        cause: u64,
+    },
+}
+
 /// A single RV64 hart with flat RAM and no devices.
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
+    mode: Privilege,
+    csrs: Csrs,
     allow_misaligned_data: bool,
     pub memory: Memory,
 }
@@ -35,6 +52,8 @@ impl Cpu {
         Self {
             registers: [0; 32],
             pc: entry,
+            mode: Privilege::Machine,
+            csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory: Memory::new(memory_size),
         }
@@ -46,6 +65,8 @@ impl Cpu {
         Ok(Self {
             registers: [0; 32],
             pc,
+            mode: Privilege::Machine,
+            csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory,
         })
@@ -59,6 +80,11 @@ impl Cpu {
         self
     }
 
+    /// Privilege the next instruction will execute with.
+    pub fn privilege(&self) -> Privilege {
+        self.mode
+    }
+
     pub fn pc(&self) -> u64 {
         self.pc
     }
@@ -70,6 +96,47 @@ impl Cpu {
     pub fn set_reg(&mut self, index: usize, value: u64) {
         if index != 0 {
             self.registers[index] = value;
+        }
+    }
+
+    /// Execute one instruction, routing any synchronous exception into a guest handler.
+    pub fn step_hart(&mut self) -> HartStep {
+        match self.step() {
+            Ok(()) => HartStep::Retired,
+            Err(trap) => {
+                let from = self.mode;
+                let (cause, value) = self.exception_details(trap);
+                let (to, entry) = self.csrs.take_exception(from, cause, self.pc, value);
+                self.mode = to;
+                self.pc = entry;
+                HartStep::TookException { from, to, cause }
+            }
+        }
+    }
+
+    fn exception_details(&self, trap: Trap) -> (u64, u64) {
+        let opcode = || {
+            self.memory
+                .read(self.pc, 4)
+                .ok()
+                .map(|bytes| bytes[0] & 0x7f)
+        };
+        match trap {
+            Trap::MisalignedInstruction(address) => (0, address),
+            Trap::Memory(error) => {
+                let cause = match opcode() {
+                    Some(0x23) => 7,
+                    Some(_) => 5,
+                    None => 1,
+                };
+                (cause, error.address)
+            }
+            Trap::IllegalInstruction(word) => (2, u64::from(word)),
+            Trap::Breakpoint => (3, self.pc),
+            Trap::MisalignedData { address, .. } => {
+                (if opcode() == Some(0x23) { 6 } else { 4 }, address)
+            }
+            Trap::EnvironmentCall => (8 + self.mode as u64, 0),
         }
     }
 
@@ -164,6 +231,29 @@ impl Cpu {
             0x0f if f3 <= 1 => None,
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
+            0x73 if instruction == 0x3020_0073 => {
+                let (mode, pc) = self
+                    .csrs
+                    .mret(self.mode)
+                    .ok_or(Trap::IllegalInstruction(instruction))?;
+                self.mode = mode;
+                next = pc;
+                None
+            }
+            0x73 if instruction == 0x1020_0073 => {
+                let (mode, pc) = self
+                    .csrs
+                    .sret(self.mode)
+                    .ok_or(Trap::IllegalInstruction(instruction))?;
+                self.mode = mode;
+                next = pc;
+                None
+            }
+            0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
+                self.csrs
+                    .instruction(self.mode, instruction, x)
+                    .ok_or(Trap::IllegalInstruction(instruction))?,
+            ),
             _ => return Err(Trap::IllegalInstruction(instruction)),
         };
         check_pc(next)?;
@@ -196,6 +286,173 @@ fn sx(value: u32, bits: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn emit(cpu: &mut Cpu, address: u64, instruction: u32) {
+        cpu.memory
+            .write(address, &instruction.to_le_bytes())
+            .unwrap();
+    }
+
+    fn csr_word(csr: u32, op: u32, source: u32, destination: u32) -> u32 {
+        csr << 20 | source << 15 | op << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn user_ecall_without_delegation_returns_through_machine_handler() {
+        let mut cpu = Cpu::new(256, 0);
+        cpu.set_reg(1, 64);
+        cpu.set_reg(2, 128);
+        for (address, instruction) in [
+            (0, csr_word(0x341, 1, 1, 0)),
+            (4, csr_word(0x305, 1, 2, 0)),
+            (8, 0x3020_0073),
+            (64, 0x0000_0073),
+            (68, 0x01b0_0513), // addi a0, zero, 27
+            (128, csr_word(0x342, 2, 0, 5)),
+            (132, csr_word(0x341, 2, 0, 6)),
+            (136, 0x0043_0313),
+            (140, csr_word(0x341, 1, 6, 0)),
+            (144, 0x3020_0073),
+        ] {
+            emit(&mut cpu, address, instruction);
+        }
+        for _ in 0..3 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::User,
+                to: Privilege::Machine,
+                cause: 8
+            }
+        );
+        assert_eq!(cpu.pc(), 128);
+        for _ in 0..6 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!(
+            (cpu.privilege(), cpu.reg(5), cpu.reg(10)),
+            (Privilege::User, 8, 27)
+        );
+    }
+
+    #[test]
+    fn fetch_load_and_store_faults_report_their_own_cause_and_address() {
+        for (entry, instruction, expected) in [
+            (128, None, 1),
+            (0, Some(0x0000_b103), 5), // ld x2, 0(x1)
+            (0, Some(0x0020_b023), 7), // sd x2, 0(x1)
+        ] {
+            let mut cpu = Cpu::new(64, entry);
+            cpu.set_reg(1, 128);
+            if let Some(word) = instruction {
+                emit(&mut cpu, entry, word);
+            }
+            assert_eq!(
+                cpu.step_hart(),
+                HartStep::TookException {
+                    from: Privilege::Machine,
+                    to: Privilege::Machine,
+                    cause: expected
+                }
+            );
+            emit(&mut cpu, 0, csr_word(0x343, 2, 0, 3));
+            cpu.step().unwrap();
+            assert_eq!(cpu.reg(3), 128);
+        }
+    }
+
+    #[test]
+    fn user_ecall_runs_a_supervisor_handler_and_returns_to_user_code() {
+        let mut cpu = Cpu::new(256, 0);
+        cpu.set_reg(1, 64); // MRET entry
+        cpu.set_reg(2, 128); // stvec
+        cpu.set_reg(3, 1 << 8); // delegate U ECALL
+        for (address, instruction) in [
+            (0, csr_word(0x341, 1, 1, 0)),
+            (4, csr_word(0x105, 1, 2, 0)),
+            (8, csr_word(0x302, 1, 3, 0)),
+            (12, 0x3020_0073), // mret
+            (64, 0x0000_0073), // ecall
+            (68, 0x02a0_0513), // addi a0, zero, 42
+            (128, csr_word(0x142, 2, 0, 5)),
+            (132, csr_word(0x141, 2, 0, 6)),
+            (136, 0x0043_0313), // addi x6, x6, 4
+            (140, csr_word(0x141, 1, 6, 0)),
+            (144, 0x1020_0073), // sret
+        ] {
+            emit(&mut cpu, address, instruction);
+        }
+        for _ in 0..4 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 64));
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::User,
+                to: Privilege::Supervisor,
+                cause: 8
+            }
+        );
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::Supervisor, 128));
+        for _ in 0..5 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 68));
+        assert_eq!(cpu.reg(5), 8);
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(cpu.reg(10), 42);
+    }
+
+    #[test]
+    fn machine_calls_cannot_be_delegated_and_save_the_faulting_pc() {
+        let mut cpu = Cpu::new(128, 0);
+        cpu.set_reg(1, 65); // vectored mtvec, but synchronous exceptions go to BASE
+        cpu.set_reg(2, u64::MAX);
+        emit(&mut cpu, 0, csr_word(0x305, 1, 1, 0));
+        emit(&mut cpu, 4, csr_word(0x302, 1, 2, 0));
+        emit(&mut cpu, 8, 0x0000_0073);
+        emit(&mut cpu, 64, csr_word(0x341, 2, 0, 3));
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::Machine,
+                to: Privilege::Machine,
+                cause: 11
+            }
+        );
+        assert_eq!(cpu.pc(), 64);
+        cpu.step().unwrap();
+        assert_eq!(cpu.reg(3), 8);
+    }
+
+    #[test]
+    fn mret_restores_user_mode_and_rejects_execution_in_user_mode() {
+        let mut cpu = Cpu::new(64, 0);
+        cpu.set_reg(1, 16);
+        emit(&mut cpu, 0, csr_word(0x341, 1, 1, 0));
+        emit(&mut cpu, 4, 0x3020_0073);
+        emit(&mut cpu, 16, 0x3020_0073);
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 16));
+        assert_eq!(cpu.step(), Err(Trap::IllegalInstruction(0x3020_0073)));
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 16));
+    }
+
+    #[test]
+    fn raw_and_elf_harts_start_in_machine_mode() {
+        assert_eq!(Cpu::new(0, 0).privilege(), Privilege::Machine);
+        let blob = crate::elf::tests::elf(&[0x0000_0013]);
+        assert_eq!(
+            Cpu::from_elf(&blob, 64).unwrap().privilege(),
+            Privilege::Machine
+        );
+    }
 
     #[test]
     fn branches_jumps_and_sign_extended_upper_immediates() {

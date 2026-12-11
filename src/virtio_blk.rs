@@ -598,6 +598,94 @@ pub fn collect_chain(
     }
 }
 
+impl VirtioBlk {
+    /// Process every request the driver has placed in the available ring,
+    /// writing completions to the used ring in `mem`. Returns how many
+    /// requests completed. Raises the used-ring interrupt unless the
+    /// driver set `VRING_AVAIL_F_NO_INTERRUPT`.
+    ///
+    /// A malformed chain sets the `FAILED` status bit and returns an
+    /// error; request-level failures (bad sector, unsupported type) are
+    /// reported through the request's status byte as usual.
+    pub fn process_queue(&mut self, mem: &mut [u8]) -> Result<usize, BlkError> {
+        self.notify_pending = false;
+        if !self.queue_ready || self.queue_num == 0 {
+            return Ok(0);
+        }
+        let avail_flags = read_u16(mem, self.queue_avail)?;
+        let avail_idx = read_u16(mem, self.queue_avail + 2)?;
+        let mut completed = 0;
+        while self.last_avail_idx != avail_idx {
+            let slot = u64::from(self.last_avail_idx % self.queue_num as u16);
+            let head = read_u16(mem, self.queue_avail + 4 + slot * 2)?;
+            let used_len = match self.execute_chain(mem, head) {
+                Ok(len) => len,
+                Err(err) => {
+                    self.status |= status::FAILED;
+                    return Err(err);
+                }
+            };
+            let used_idx = read_u16(mem, self.queue_used + 2)?;
+            let used_slot = u64::from(used_idx % self.queue_num as u16);
+            let entry = self.queue_used + 4 + used_slot * 8;
+            write_u32(mem, entry, u32::from(head))?;
+            write_u32(mem, entry + 4, used_len)?;
+            write_u16(mem, self.queue_used + 2, used_idx.wrapping_add(1))?;
+            self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+            completed += 1;
+        }
+        if completed > 0 && avail_flags & 1 == 0 {
+            self.interrupt_status |= INTERRUPT_USED_RING;
+        }
+        Ok(completed)
+    }
+
+    fn execute_chain(&mut self, mem: &mut [u8], head: u16) -> Result<u32, BlkError> {
+        let chain = collect_chain(mem, self.queue_desc, head, self.queue_num)?;
+        if chain.len() < 2 {
+            return Err(BlkError::MalformedQueue);
+        }
+        let (header, rest) = chain.split_first().unwrap();
+        let (status_desc, data_descs) = rest.split_last().unwrap();
+        if header.len < 16 || header.is_writable() {
+            return Err(BlkError::MalformedQueue);
+        }
+        if status_desc.len < 1 || !status_desc.is_writable() {
+            return Err(BlkError::MalformedQueue);
+        }
+        let header_bytes = guest_slice(mem, header.addr, 16)?;
+        let req_type = u32::from_le_bytes(header_bytes[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(header_bytes[8..16].try_into().unwrap());
+
+        // Gather the data buffers. Direction must match the request:
+        // device-writable for reads, device-readable for writes.
+        let mut data = Vec::new();
+        for desc in data_descs {
+            match req_type {
+                REQ_IN if !desc.is_writable() => return Err(BlkError::MalformedQueue),
+                REQ_OUT if desc.is_writable() => return Err(BlkError::MalformedQueue),
+                _ => {}
+            }
+            data.extend_from_slice(guest_slice(mem, desc.addr, desc.len as usize)?);
+        }
+
+        let status_byte = self.process_request(req_type, sector, &mut data);
+
+        let mut written = 0u32;
+        if req_type == REQ_IN && status_byte == STATUS_OK {
+            let mut offset = 0;
+            for desc in data_descs {
+                let len = desc.len as usize;
+                guest_slice_mut(mem, desc.addr, len)?.copy_from_slice(&data[offset..offset + len]);
+                offset += len;
+                written += desc.len;
+            }
+        }
+        guest_slice_mut(mem, status_desc.addr, 1)?[0] = status_byte;
+        Ok(written + 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,5 +990,82 @@ mod tests {
             collect_chain(&mem, 0x1_0000, 0, 4),
             Err(BlkError::GuestMemoryOutOfBounds)
         );
+    }
+
+    /// Guest memory layout for queue tests: descriptor table at 0x000,
+    /// avail ring at 0x400, used ring at 0x800, header at 0xc00,
+    /// data buffer at 0x1000, status byte at 0x1400.
+    fn queue_disk(mem: &mut [u8]) -> VirtioBlk {
+        let mut disk = VirtioBlk::new_sectors(8);
+        disk.write_reg(reg::QUEUE_NUM, 8);
+        disk.write_reg(reg::QUEUE_DESC_LOW, 0x000);
+        disk.write_reg(reg::QUEUE_AVAIL_LOW, 0x400);
+        disk.write_reg(reg::QUEUE_USED_LOW, 0x800);
+        disk.write_reg(reg::QUEUE_READY, 1);
+        put_desc(
+            mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0xc00,
+                len: 16,
+                flags: DESC_F_NEXT,
+                next: 1,
+            },
+        );
+        put_desc(
+            mem,
+            0,
+            1,
+            Descriptor {
+                addr: 0x1000,
+                len: SECTOR_SIZE as u32,
+                flags: DESC_F_NEXT | DESC_F_WRITE,
+                next: 2,
+            },
+        );
+        put_desc(
+            mem,
+            0,
+            2,
+            Descriptor {
+                addr: 0x1400,
+                len: 1,
+                flags: DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        disk
+    }
+
+    fn submit(mem: &mut [u8], req_type: u32, sector: u64) {
+        mem[0xc00..0xc04].copy_from_slice(&req_type.to_le_bytes());
+        mem[0xc08..0xc10].copy_from_slice(&sector.to_le_bytes());
+        mem[0x404..0x406].copy_from_slice(&0u16.to_le_bytes()); // avail ring[0] = head 0
+        mem[0x402..0x404].copy_from_slice(&1u16.to_le_bytes()); // avail idx = 1
+    }
+
+    #[test]
+    fn queue_read_request_fills_data_status_and_used_ring() {
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        disk.write_sectors(5, &[0x77; SECTOR_SIZE]).unwrap();
+        submit(&mut mem, REQ_IN, 5);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert!(mem[0x1000..0x1000 + SECTOR_SIZE].iter().all(|&b| b == 0x77));
+        assert_eq!(mem[0x1400], STATUS_OK);
+        // Used ring: idx 1, entry id 0, len = sector + status byte.
+        assert_eq!(u16::from_le_bytes([mem[0x802], mem[0x803]]), 1);
+        assert_eq!(u32::from_le_bytes(mem[0x804..0x808].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(mem[0x808..0x80c].try_into().unwrap()),
+            SECTOR_SIZE as u32 + 1
+        );
+        assert_eq!(
+            disk.interrupt_status() & INTERRUPT_USED_RING,
+            INTERRUPT_USED_RING
+        );
+        // Nothing new: a second pass completes zero requests.
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 0);
     }
 }

@@ -45,6 +45,11 @@ pub const REG_MSR: u64 = 6;
 /// Scratch register.
 pub const REG_SCR: u64 = 7;
 
+/// IER bit: interrupt when received data is ready.
+pub const IER_RX_READY: u8 = 0x01;
+/// IER bit: interrupt when the transmitter can accept more bytes.
+pub const IER_TX_EMPTY: u8 = 0x02;
+
 /// LSR bit: received data is ready to read.
 pub const LSR_DATA_READY: u8 = 0x01;
 /// LSR bit: input was dropped because the receive FIFO was full.
@@ -66,6 +71,7 @@ pub struct Uart {
     tx: VecDeque<u8>,
     rx: VecDeque<u8>,
     overrun: bool,
+    ier: u8,
 }
 
 impl Default for Uart {
@@ -80,6 +86,7 @@ impl Uart {
             tx: VecDeque::new(),
             rx: VecDeque::new(),
             overrun: false,
+            ier: 0,
         }
     }
 
@@ -119,6 +126,15 @@ impl Uart {
         self.rx.len()
     }
 
+    /// Whether an enabled interrupt source is currently asserting.
+    /// The caller delivers this to the interrupt controller; reading
+    /// the data register or queueing output clears the source.
+    pub fn interrupt_pending(&self) -> bool {
+        let rx = self.ier & IER_RX_READY != 0 && !self.rx.is_empty();
+        let tx = self.ier & IER_TX_EMPTY != 0 && self.tx.is_empty();
+        rx || tx
+    }
+
     /// Current line status. Reading LSR through [`Uart::read`] clears
     /// the overrun bit, matching 16550 behaviour.
     pub fn line_status(&self) -> u8 {
@@ -142,6 +158,7 @@ impl Uart {
     pub fn read(&mut self, offset: u64) -> Result<u8, UartError> {
         match offset {
             REG_DATA => Ok(self.rx.pop_front().unwrap_or(0)),
+            REG_IER => Ok(self.ier),
             REG_LSR => {
                 let status = self.line_status();
                 self.overrun = false;
@@ -159,6 +176,10 @@ impl Uart {
                 if self.tx.len() < FIFO_CAPACITY {
                     self.tx.push_back(value);
                 }
+                Ok(())
+            }
+            REG_IER => {
+                self.ier = value & (IER_RX_READY | IER_TX_EMPTY);
                 Ok(())
             }
             _ if offset < SIZE => Ok(()),
@@ -223,6 +244,30 @@ mod tests {
         assert_ne!(status & LSR_OVERRUN, 0);
         assert_ne!(status & LSR_DATA_READY, 0);
         assert_eq!(uart.read(REG_LSR).unwrap() & LSR_OVERRUN, 0);
+    }
+
+    #[test]
+    fn rx_interrupt_needs_enable_and_data() {
+        let mut uart = Uart::new();
+        uart.push_input(b'a');
+        assert!(!uart.interrupt_pending());
+        uart.write(REG_IER, IER_RX_READY).unwrap();
+        assert_eq!(uart.read(REG_IER).unwrap(), IER_RX_READY);
+        assert!(uart.interrupt_pending());
+        assert_eq!(uart.read(REG_DATA).unwrap(), b'a');
+        assert!(!uart.interrupt_pending());
+    }
+
+    #[test]
+    fn tx_interrupt_clears_when_output_queued() {
+        let mut uart = Uart::new();
+        uart.write(REG_IER, IER_TX_EMPTY | 0x80).unwrap();
+        assert_eq!(uart.read(REG_IER).unwrap(), IER_TX_EMPTY);
+        assert!(uart.interrupt_pending());
+        uart.write(REG_DATA, b'x').unwrap();
+        assert!(!uart.interrupt_pending());
+        uart.drain_output();
+        assert!(uart.interrupt_pending());
     }
 
     #[test]

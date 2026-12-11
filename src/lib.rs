@@ -16,6 +16,7 @@
 pub mod cpu;
 pub mod elf;
 pub mod memory;
+pub mod uart;
 pub mod virtio_blk;
 
 /// Returns the crate version from `Cargo.toml`.

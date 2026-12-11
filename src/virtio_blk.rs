@@ -328,6 +328,124 @@ impl VirtioBlk {
     }
 }
 
+impl VirtioBlk {
+    /// Reset device state (status, features, queue, interrupts) while
+    /// keeping the disk image, as a guest writing 0 to `Status` requests.
+    pub fn reset(&mut self) {
+        self.device_features_sel = 0;
+        self.driver_features = 0;
+        self.driver_features_sel = 0;
+        self.status = 0;
+        self.queue_sel = 0;
+        self.queue_num = 0;
+        self.queue_ready = false;
+        self.queue_desc = 0;
+        self.queue_avail = 0;
+        self.queue_used = 0;
+        self.interrupt_status = 0;
+        self.last_avail_idx = 0;
+        self.notify_pending = false;
+        self.config_generation = self.config_generation.wrapping_add(1);
+    }
+
+    /// Whether a queue notification is waiting for [`Self::process_queue`].
+    pub fn notify_pending(&self) -> bool {
+        self.notify_pending
+    }
+
+    /// Pending interrupt bits, as read from `InterruptStatus`.
+    pub fn interrupt_status(&self) -> u32 {
+        self.interrupt_status
+    }
+
+    /// Queue size the driver configured (0 until set).
+    pub fn queue_num(&self) -> u32 {
+        self.queue_num
+    }
+
+    /// Whether the driver marked the queue ready.
+    pub fn queue_ready(&self) -> bool {
+        self.queue_ready
+    }
+
+    /// Write a 32-bit MMIO register at `offset` from the window base.
+    /// Read-only and unknown offsets are ignored.
+    pub fn write_reg(&mut self, offset: u64, value: u32) {
+        match offset {
+            reg::DEVICE_FEATURES_SEL => self.device_features_sel = value,
+            reg::DRIVER_FEATURES_SEL => self.driver_features_sel = value,
+            reg::DRIVER_FEATURES => {
+                let shift = self.driver_features_sel * 32;
+                if shift < 64 {
+                    let mask = 0xffff_ffffu64 << shift;
+                    self.driver_features =
+                        (self.driver_features & !mask) | ((value as u64) << shift);
+                }
+            }
+            reg::QUEUE_SEL => self.queue_sel = value,
+            reg::QUEUE_NUM => {
+                if self.queue_sel == 0 {
+                    self.queue_num = value.min(QUEUE_NUM_MAX);
+                }
+            }
+            reg::QUEUE_READY => {
+                if self.queue_sel == 0 {
+                    self.queue_ready = value != 0;
+                    if self.queue_ready {
+                        self.last_avail_idx = 0;
+                    }
+                }
+            }
+            reg::QUEUE_NOTIFY => {
+                if value == 0 && self.queue_ready {
+                    self.notify_pending = true;
+                }
+            }
+            reg::INTERRUPT_ACK => self.interrupt_status &= !value,
+            reg::STATUS => self.write_status(value as u8),
+            reg::QUEUE_DESC_LOW => self.queue_desc = set_low(self.queue_desc, value),
+            reg::QUEUE_DESC_HIGH => self.queue_desc = set_high(self.queue_desc, value),
+            reg::QUEUE_AVAIL_LOW => self.queue_avail = set_low(self.queue_avail, value),
+            reg::QUEUE_AVAIL_HIGH => self.queue_avail = set_high(self.queue_avail, value),
+            reg::QUEUE_USED_LOW => self.queue_used = set_low(self.queue_used, value),
+            reg::QUEUE_USED_HIGH => self.queue_used = set_high(self.queue_used, value),
+            _ => {}
+        }
+    }
+
+    fn write_status(&mut self, value: u8) {
+        if value == 0 {
+            self.reset();
+            return;
+        }
+        let mut next = self.status | value;
+        // FEATURES_OK is only kept if the driver accepted a subset of the
+        // offered features; otherwise the device clears it so the driver
+        // knows negotiation failed.
+        if next & status::FEATURES_OK != 0 && self.driver_features & !self.device_features() != 0 {
+            next &= !status::FEATURES_OK;
+        }
+        self.status = next;
+    }
+
+    /// Absolute-address write, mirroring [`Self::read_mmio`].
+    pub fn write_mmio(&mut self, addr: u64, value: u32) {
+        if let Some(offset) = addr.checked_sub(MMIO_BASE)
+            && offset < MMIO_SIZE
+        {
+            self.write_reg(offset, value);
+        }
+    }
+}
+
+fn set_low(word: u64, value: u32) -> u64 {
+    (word & 0xffff_ffff_0000_0000) | u64::from(value)
+}
+
+fn set_high(word: u64, value: u32) -> u64 {
+    (word & 0xffff_ffff) | (u64::from(value) << 32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +556,70 @@ mod tests {
             disk.read_reg(reg::DEVICE_FEATURES) as u64,
             disk.device_features()
         );
+    }
+
+    #[test]
+    fn driver_handshake_and_feature_negotiation() {
+        let mut disk = VirtioBlk::new_sectors(4);
+        disk.write_reg(reg::STATUS, u32::from(status::ACKNOWLEDGE));
+        disk.write_reg(reg::STATUS, u32::from(status::DRIVER));
+        disk.write_reg(reg::DRIVER_FEATURES, FEATURE_FLUSH as u32);
+        assert_eq!(disk.driver_features(), FEATURE_FLUSH);
+        disk.write_reg(reg::STATUS, u32::from(status::FEATURES_OK));
+        assert_eq!(disk.status() & status::FEATURES_OK, status::FEATURES_OK);
+        disk.write_reg(reg::STATUS, u32::from(status::DRIVER_OK));
+        assert!(disk.is_driver_ok());
+        // Writing 0 to Status resets the device but keeps the disk.
+        disk.write_reg(reg::STATUS, 0);
+        assert_eq!(disk.status(), 0);
+        assert_eq!(disk.driver_features(), 0);
+        assert_eq!(disk.capacity_sectors(), 4);
+    }
+
+    #[test]
+    fn unoffered_feature_clears_features_ok() {
+        let mut disk = VirtioBlk::new_sectors(1);
+        disk.write_reg(reg::DRIVER_FEATURES, 1); // SIZE_MAX, not offered
+        disk.write_reg(reg::STATUS, u32::from(status::FEATURES_OK));
+        assert_eq!(disk.status() & status::FEATURES_OK, 0);
+    }
+
+    #[test]
+    fn feature_selector_reads_high_word() {
+        let disk = VirtioBlk::new_sectors(1);
+        let mut disk = disk;
+        disk.write_reg(reg::DEVICE_FEATURES_SEL, 1);
+        assert_eq!(disk.read_reg(reg::DEVICE_FEATURES), 0);
+        disk.write_reg(reg::DEVICE_FEATURES_SEL, 9);
+        assert_eq!(disk.read_reg(reg::DEVICE_FEATURES), 0);
+    }
+
+    #[test]
+    fn queue_configuration_registers() {
+        let mut disk = VirtioBlk::new_sectors(1);
+        assert_eq!(disk.read_reg(reg::QUEUE_NUM_MAX), QUEUE_NUM_MAX);
+        disk.write_reg(reg::QUEUE_SEL, 1);
+        assert_eq!(disk.read_reg(reg::QUEUE_NUM_MAX), 0);
+        disk.write_reg(reg::QUEUE_NUM, 8);
+        assert_eq!(disk.queue_num(), 0, "only queue 0 exists");
+        disk.write_reg(reg::QUEUE_SEL, 0);
+        disk.write_reg(reg::QUEUE_NUM, 10_000);
+        assert_eq!(disk.queue_num(), QUEUE_NUM_MAX);
+        disk.write_reg(reg::QUEUE_DESC_LOW, 0x1000);
+        disk.write_reg(reg::QUEUE_DESC_HIGH, 0x2);
+        disk.write_reg(reg::QUEUE_READY, 1);
+        assert!(disk.queue_ready());
+        assert_eq!(disk.read_reg(reg::QUEUE_READY), 1);
+        disk.write_reg(reg::QUEUE_NOTIFY, 0);
+        assert!(disk.notify_pending());
+    }
+
+    #[test]
+    fn interrupt_ack_clears_only_acked_bits() {
+        let mut disk = VirtioBlk::new_sectors(1);
+        disk.interrupt_status = INTERRUPT_USED_RING | INTERRUPT_CONFIG;
+        disk.write_reg(reg::INTERRUPT_ACK, INTERRUPT_USED_RING);
+        assert_eq!(disk.interrupt_status(), INTERRUPT_CONFIG);
+        assert_eq!(disk.read_reg(reg::INTERRUPT_STATUS), INTERRUPT_CONFIG);
     }
 }

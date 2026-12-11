@@ -26,6 +26,7 @@ impl From<MemoryError> for Trap {
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
+    allow_misaligned_data: bool,
     pub memory: Memory,
 }
 
@@ -34,6 +35,7 @@ impl Cpu {
         Self {
             registers: [0; 32],
             pc: entry,
+            allow_misaligned_data: false,
             memory: Memory::new(memory_size),
         }
     }
@@ -44,8 +46,17 @@ impl Cpu {
         Ok(Self {
             registers: [0; 32],
             pc,
+            allow_misaligned_data: false,
             memory,
         })
+    }
+
+    /// Let ordinary loads and stores access unaligned bytes in flat RAM.
+    ///
+    /// The default traps instead. Instruction alignment is unchanged.
+    pub fn with_misaligned_data(mut self) -> Self {
+        self.allow_misaligned_data = true;
+        self
     }
 
     pub fn pc(&self) -> u64 {
@@ -91,7 +102,9 @@ impl Cpu {
                     _ => return Err(Trap::IllegalInstruction(instruction)),
                 };
                 let address = x.wrapping_add(imm_i);
-                check_data(address, size)?;
+                if !self.allow_misaligned_data {
+                    check_data(address, size)?;
+                }
                 let mut bytes = [0; 8];
                 bytes[..size].copy_from_slice(self.memory.read(address, size)?);
                 let raw = u64::from_le_bytes(bytes);
@@ -106,7 +119,9 @@ impl Cpu {
                 let size = 1_usize << f3;
                 let offset = sx(((instruction >> 25) << 5) | ((instruction >> 7) & 31), 12);
                 let address = x.wrapping_add(offset);
-                check_data(address, size)?;
+                if !self.allow_misaligned_data {
+                    check_data(address, size)?;
+                }
                 self.memory.write(address, &y.to_le_bytes()[..size])?;
                 None
             }

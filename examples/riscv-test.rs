@@ -36,8 +36,9 @@ fn main() -> ExitCode {
     let result = fs::read(&path)
         .map_err(|err| err.to_string())
         .and_then(|bytes| {
-            let mut cpu =
-                Cpu::from_elf(&bytes, RAM_SIZE).map_err(|err| format!("ELF load: {err:?}"))?;
+            let mut cpu = Cpu::from_elf(&bytes, RAM_SIZE)
+                .map_err(|err| format!("ELF load: {err:?}"))?
+                .with_misaligned_data();
             run(&mut cpu, MAX_STEPS)
         });
     match result {

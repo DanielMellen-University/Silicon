@@ -50,6 +50,13 @@ pub const IER_RX_READY: u8 = 0x01;
 /// IER bit: interrupt when the transmitter can accept more bytes.
 pub const IER_TX_EMPTY: u8 = 0x02;
 
+/// IIR value when no interrupt is pending.
+pub const IIR_NONE: u8 = 0x01;
+/// IIR value for a transmit-empty interrupt.
+pub const IIR_TX_EMPTY: u8 = 0x02;
+/// IIR value for a received-data interrupt (highest priority here).
+pub const IIR_RX_READY: u8 = 0x04;
+
 /// LSR bit: received data is ready to read.
 pub const LSR_DATA_READY: u8 = 0x01;
 /// LSR bit: input was dropped because the receive FIFO was full.
@@ -135,6 +142,18 @@ impl Uart {
         rx || tx
     }
 
+    /// Interrupt identification for the highest-priority pending
+    /// source, or [`IIR_NONE`] when nothing enabled is asserting.
+    pub fn interrupt_id(&self) -> u8 {
+        if self.ier & IER_RX_READY != 0 && !self.rx.is_empty() {
+            IIR_RX_READY
+        } else if self.ier & IER_TX_EMPTY != 0 && self.tx.is_empty() {
+            IIR_TX_EMPTY
+        } else {
+            IIR_NONE
+        }
+    }
+
     /// Current line status. Reading LSR through [`Uart::read`] clears
     /// the overrun bit, matching 16550 behaviour.
     pub fn line_status(&self) -> u8 {
@@ -159,6 +178,7 @@ impl Uart {
         match offset {
             REG_DATA => Ok(self.rx.pop_front().unwrap_or(0)),
             REG_IER => Ok(self.ier),
+            REG_IIR_FCR => Ok(self.interrupt_id()),
             REG_LSR => {
                 let status = self.line_status();
                 self.overrun = false;
@@ -268,6 +288,18 @@ mod tests {
         assert!(!uart.interrupt_pending());
         uart.drain_output();
         assert!(uart.interrupt_pending());
+    }
+
+    #[test]
+    fn interrupt_id_prefers_rx_over_tx() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_NONE);
+        uart.write(REG_IER, IER_RX_READY | IER_TX_EMPTY).unwrap();
+        assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_TX_EMPTY);
+        uart.push_input(b'a');
+        assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_RX_READY);
+        uart.read(REG_DATA).unwrap();
+        assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_TX_EMPTY);
     }
 
     #[test]

@@ -298,6 +298,49 @@ mod tests {
     }
 
     #[test]
+    fn user_ecall_runs_a_supervisor_handler_and_returns_to_user_code() {
+        let mut cpu = Cpu::new(256, 0);
+        cpu.set_reg(1, 64); // MRET entry
+        cpu.set_reg(2, 128); // stvec
+        cpu.set_reg(3, 1 << 8); // delegate U ECALL
+        for (address, instruction) in [
+            (0, csr_word(0x341, 1, 1, 0)),
+            (4, csr_word(0x105, 1, 2, 0)),
+            (8, csr_word(0x302, 1, 3, 0)),
+            (12, 0x3020_0073), // mret
+            (64, 0x0000_0073), // ecall
+            (68, 0x02a0_0513), // addi a0, zero, 42
+            (128, csr_word(0x142, 2, 0, 5)),
+            (132, csr_word(0x141, 2, 0, 6)),
+            (136, 0x0043_0313), // addi x6, x6, 4
+            (140, csr_word(0x141, 1, 6, 0)),
+            (144, 0x1020_0073), // sret
+        ] {
+            emit(&mut cpu, address, instruction);
+        }
+        for _ in 0..4 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 64));
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::User,
+                to: Privilege::Supervisor,
+                cause: 8
+            }
+        );
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::Supervisor, 128));
+        for _ in 0..5 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 68));
+        assert_eq!(cpu.reg(5), 8);
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(cpu.reg(10), 42);
+    }
+
+    #[test]
     fn machine_calls_cannot_be_delegated_and_save_the_faulting_pc() {
         let mut cpu = Cpu::new(128, 0);
         cpu.set_reg(1, 65); // vectored mtvec, but synchronous exceptions go to BASE

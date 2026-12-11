@@ -64,6 +64,10 @@ pub const FCR_RX_RESET: u8 = 0x02;
 /// FCR bit: clear the transmit FIFO (self-clearing).
 pub const FCR_TX_RESET: u8 = 0x04;
 
+/// LCR bit: offsets 0 and 1 access the baud divisor latch instead
+/// of the data and interrupt-enable registers.
+pub const LCR_DLAB: u8 = 0x80;
+
 /// LSR bit: received data is ready to read.
 pub const LSR_DATA_READY: u8 = 0x01;
 /// LSR bit: input was dropped because the receive FIFO was full.
@@ -87,6 +91,8 @@ pub struct Uart {
     overrun: bool,
     ier: u8,
     fifo_enabled: bool,
+    lcr: u8,
+    divisor: u16,
 }
 
 impl Default for Uart {
@@ -103,6 +109,8 @@ impl Uart {
             overrun: false,
             ier: 0,
             fifo_enabled: true,
+            lcr: 0,
+            divisor: 1,
         }
     }
 
@@ -150,6 +158,15 @@ impl Uart {
         self.rx.len()
     }
 
+    /// Baud divisor programmed through the divisor latch.
+    pub fn divisor(&self) -> u16 {
+        self.divisor
+    }
+
+    fn dlab(&self) -> bool {
+        self.lcr & LCR_DLAB != 0
+    }
+
     /// Whether an enabled interrupt source is currently asserting.
     /// The caller delivers this to the interrupt controller; reading
     /// the data register or queueing output clears the source.
@@ -193,8 +210,11 @@ impl Uart {
     /// Read one MMIO register by offset from [`BASE_ADDRESS`].
     pub fn read(&mut self, offset: u64) -> Result<u8, UartError> {
         match offset {
+            REG_DATA if self.dlab() => Ok(self.divisor as u8),
             REG_DATA => Ok(self.rx.pop_front().unwrap_or(0)),
+            REG_IER if self.dlab() => Ok((self.divisor >> 8) as u8),
             REG_IER => Ok(self.ier),
+            REG_LCR => Ok(self.lcr),
             REG_IIR_FCR => Ok(self.interrupt_id()),
             REG_LSR => {
                 let status = self.line_status();
@@ -209,6 +229,10 @@ impl Uart {
     /// Write one MMIO register by offset from [`BASE_ADDRESS`].
     pub fn write(&mut self, offset: u64, value: u8) -> Result<(), UartError> {
         match offset {
+            REG_DATA if self.dlab() => {
+                self.divisor = (self.divisor & 0xff00) | u16::from(value);
+                Ok(())
+            }
             REG_DATA => {
                 if self.tx.len() < self.capacity() {
                     self.tx.push_back(value);
@@ -224,6 +248,14 @@ impl Uart {
                 if value & FCR_TX_RESET != 0 {
                     self.tx.clear();
                 }
+                Ok(())
+            }
+            REG_IER if self.dlab() => {
+                self.divisor = (self.divisor & 0x00ff) | (u16::from(value) << 8);
+                Ok(())
+            }
+            REG_LCR => {
+                self.lcr = value;
                 Ok(())
             }
             REG_IER => {
@@ -354,6 +386,23 @@ mod tests {
         uart.write(REG_DATA, b'y').unwrap();
         assert_eq!(uart.drain_output(), b"x");
         assert_eq!(uart.read(REG_LSR).unwrap() & LSR_TX_EMPTY, LSR_TX_EMPTY);
+    }
+
+    #[test]
+    fn divisor_latch_round_trips_through_dlab() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.divisor(), 1);
+        uart.write(REG_LCR, LCR_DLAB | 0x03).unwrap();
+        assert_eq!(uart.read(REG_LCR).unwrap(), LCR_DLAB | 0x03);
+        uart.write(REG_DATA, 0x34).unwrap();
+        uart.write(REG_IER, 0x12).unwrap();
+        assert_eq!(uart.read(REG_DATA).unwrap(), 0x34);
+        assert_eq!(uart.read(REG_IER).unwrap(), 0x12);
+        assert_eq!(uart.divisor(), 0x1234);
+        assert_eq!(uart.output_len(), 0);
+        uart.write(REG_LCR, 0x03).unwrap();
+        uart.write(REG_DATA, b'z').unwrap();
+        assert_eq!(uart.drain_output(), b"z");
     }
 
     #[test]

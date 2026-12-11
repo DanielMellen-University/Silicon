@@ -33,6 +33,11 @@ pub(super) struct Csrs {
     mepc: u64,
     mcause: u64,
     mtval: u64,
+    stvec: u64,
+    sscratch: u64,
+    sepc: u64,
+    scause: u64,
+    stval: u64,
 }
 
 fn vec_base_mode(value: u64) -> u64 {
@@ -42,6 +47,12 @@ fn vec_base_mode(value: u64) -> u64 {
 impl Csrs {
     fn read(&self, number: u32) -> Option<u64> {
         Some(match number {
+            0x100 => (self.status & S_FIELDS) | UXL64,
+            0x105 => self.stvec,
+            0x140 => self.sscratch,
+            0x141 => self.sepc,
+            0x142 => self.scause,
+            0x143 => self.stval,
             0x300 => self.status | UXL64 | SXL64,
             0x302 => self.medeleg,
             0x305 => self.mtvec,
@@ -55,6 +66,12 @@ impl Csrs {
 
     fn write(&mut self, number: u32, value: u64) -> Option<()> {
         match number {
+            0x100 => self.status = (self.status & !S_FIELDS) | (value & S_FIELDS),
+            0x105 => self.stvec = vec_base_mode(value),
+            0x140 => self.sscratch = value,
+            0x141 => self.sepc = value & !3,
+            0x142 => self.scause = value,
+            0x143 => self.stval = value,
             0x300 => {
                 self.status = value & M_FIELDS;
                 if self.status & MPP == 2 << 11 {
@@ -109,6 +126,21 @@ mod tests {
 
     pub(super) fn word(csr: u32, operation: u32, source: u32, destination: u32) -> u32 {
         csr << 20 | source << 15 | operation << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn supervisor_status_alias_updates_only_supervisor_fields() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x300, MIE).unwrap();
+        let write = word(0x100, 1, 1, 2);
+        assert_eq!(csrs.instruction(Privilege::User, write, SIE), None);
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, write, SIE),
+            Some(UXL64)
+        );
+        assert_eq!(csrs.read(0x300), Some(UXL64 | SXL64 | MIE | SIE));
+        csrs.write(0x141, 0xff).unwrap();
+        assert_eq!(csrs.read(0x141), Some(0xfc));
     }
 
     #[test]

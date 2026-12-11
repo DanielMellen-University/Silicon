@@ -57,6 +57,13 @@ pub const IIR_TX_EMPTY: u8 = 0x02;
 /// IIR value for a received-data interrupt (highest priority here).
 pub const IIR_RX_READY: u8 = 0x04;
 
+/// FCR bit: enable the 16-byte FIFOs (otherwise one byte each).
+pub const FCR_FIFO_ENABLE: u8 = 0x01;
+/// FCR bit: clear the receive FIFO (self-clearing).
+pub const FCR_RX_RESET: u8 = 0x02;
+/// FCR bit: clear the transmit FIFO (self-clearing).
+pub const FCR_TX_RESET: u8 = 0x04;
+
 /// LSR bit: received data is ready to read.
 pub const LSR_DATA_READY: u8 = 0x01;
 /// LSR bit: input was dropped because the receive FIFO was full.
@@ -79,6 +86,7 @@ pub struct Uart {
     rx: VecDeque<u8>,
     overrun: bool,
     ier: u8,
+    fifo_enabled: bool,
 }
 
 impl Default for Uart {
@@ -94,13 +102,22 @@ impl Uart {
             rx: VecDeque::new(),
             overrun: false,
             ier: 0,
+            fifo_enabled: true,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        if self.fifo_enabled {
+            FIFO_CAPACITY
+        } else {
+            1
         }
     }
 
     /// Queue one host input byte for the guest. Returns `false` and
     /// drops the byte when the receive FIFO is full.
     pub fn push_input(&mut self, byte: u8) -> bool {
-        if self.rx.len() >= FIFO_CAPACITY {
+        if self.rx.len() >= self.capacity() {
             self.overrun = true;
             return false;
         }
@@ -164,7 +181,7 @@ impl Uart {
         if self.overrun {
             status |= LSR_OVERRUN;
         }
-        if self.tx.len() < FIFO_CAPACITY {
+        if self.tx.len() < self.capacity() {
             status |= LSR_TX_EMPTY;
         }
         if self.tx.is_empty() {
@@ -193,8 +210,19 @@ impl Uart {
     pub fn write(&mut self, offset: u64, value: u8) -> Result<(), UartError> {
         match offset {
             REG_DATA => {
-                if self.tx.len() < FIFO_CAPACITY {
+                if self.tx.len() < self.capacity() {
                     self.tx.push_back(value);
+                }
+                Ok(())
+            }
+            REG_IIR_FCR => {
+                self.fifo_enabled = value & FCR_FIFO_ENABLE != 0;
+                if value & FCR_RX_RESET != 0 {
+                    self.rx.clear();
+                    self.overrun = false;
+                }
+                if value & FCR_TX_RESET != 0 {
+                    self.tx.clear();
                 }
                 Ok(())
             }
@@ -300,6 +328,32 @@ mod tests {
         assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_RX_READY);
         uart.read(REG_DATA).unwrap();
         assert_eq!(uart.read(REG_IIR_FCR).unwrap(), IIR_TX_EMPTY);
+    }
+
+    #[test]
+    fn fcr_resets_clear_queued_bytes() {
+        let mut uart = Uart::new();
+        uart.push_input_bytes(b"in");
+        uart.write(REG_DATA, b'o').unwrap();
+        uart.write(REG_IIR_FCR, FCR_FIFO_ENABLE | FCR_RX_RESET)
+            .unwrap();
+        assert_eq!(uart.input_len(), 0);
+        assert_eq!(uart.output_len(), 1);
+        uart.write(REG_IIR_FCR, FCR_FIFO_ENABLE | FCR_TX_RESET)
+            .unwrap();
+        assert_eq!(uart.output_len(), 0);
+    }
+
+    #[test]
+    fn disabling_fifos_shrinks_capacity_to_one() {
+        let mut uart = Uart::new();
+        uart.write(REG_IIR_FCR, 0).unwrap();
+        assert!(uart.push_input(b'a'));
+        assert!(!uart.push_input(b'b'));
+        uart.write(REG_DATA, b'x').unwrap();
+        uart.write(REG_DATA, b'y').unwrap();
+        assert_eq!(uart.drain_output(), b"x");
+        assert_eq!(uart.read(REG_LSR).unwrap() & LSR_TX_EMPTY, LSR_TX_EMPTY);
     }
 
     #[test]

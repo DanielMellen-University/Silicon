@@ -179,6 +179,15 @@ impl Cpu {
             0x0f if f3 <= 1 => None,
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
+            0x73 if instruction == 0x3020_0073 => {
+                let (mode, pc) = self
+                    .csrs
+                    .mret(self.mode)
+                    .ok_or(Trap::IllegalInstruction(instruction))?;
+                self.mode = mode;
+                next = pc;
+                None
+            }
             0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
                 self.csrs
                     .instruction(self.mode, instruction, x)
@@ -216,6 +225,30 @@ fn sx(value: u32, bits: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn emit(cpu: &mut Cpu, address: u64, instruction: u32) {
+        cpu.memory
+            .write(address, &instruction.to_le_bytes())
+            .unwrap();
+    }
+
+    fn csr_word(csr: u32, op: u32, source: u32, destination: u32) -> u32 {
+        csr << 20 | source << 15 | op << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn mret_restores_user_mode_and_rejects_execution_in_user_mode() {
+        let mut cpu = Cpu::new(64, 0);
+        cpu.set_reg(1, 16);
+        emit(&mut cpu, 0, csr_word(0x341, 1, 1, 0));
+        emit(&mut cpu, 4, 0x3020_0073);
+        emit(&mut cpu, 16, 0x3020_0073);
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 16));
+        assert_eq!(cpu.step(), Err(Trap::IllegalInstruction(0x3020_0073)));
+        assert_eq!((cpu.privilege(), cpu.pc()), (Privilege::User, 16));
+    }
 
     #[test]
     fn raw_and_elf_harts_start_in_machine_mode() {

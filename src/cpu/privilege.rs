@@ -45,6 +45,26 @@ fn vec_base_mode(value: u64) -> u64 {
 }
 
 impl Csrs {
+    pub(super) fn mret(&mut self, mode: Privilege) -> Option<(Privilege, u64)> {
+        if mode != Privilege::Machine {
+            return None;
+        }
+        let to = match (self.status & MPP) >> 11 {
+            1 => Privilege::Supervisor,
+            3 => Privilege::Machine,
+            _ => Privilege::User,
+        };
+        let previous = self.status & MPIE != 0;
+        self.status = (self.status & !(MIE | MPP)) | MPIE;
+        if previous {
+            self.status |= MIE;
+        }
+        if to != Privilege::Machine {
+            self.status &= !MPRV;
+        }
+        Some((to, self.mepc))
+    }
+
     fn read(&self, number: u32) -> Option<u64> {
         Some(match number {
             0x100 => (self.status & S_FIELDS) | UXL64,

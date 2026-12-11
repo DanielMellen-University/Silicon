@@ -298,6 +298,32 @@ mod tests {
     }
 
     #[test]
+    fn fetch_load_and_store_faults_report_their_own_cause_and_address() {
+        for (entry, instruction, expected) in [
+            (128, None, 1),
+            (0, Some(0x0000_b103), 5), // ld x2, 0(x1)
+            (0, Some(0x0020_b023), 7), // sd x2, 0(x1)
+        ] {
+            let mut cpu = Cpu::new(64, entry);
+            cpu.set_reg(1, 128);
+            if let Some(word) = instruction {
+                emit(&mut cpu, entry, word);
+            }
+            assert_eq!(
+                cpu.step_hart(),
+                HartStep::TookException {
+                    from: Privilege::Machine,
+                    to: Privilege::Machine,
+                    cause: expected
+                }
+            );
+            emit(&mut cpu, 0, csr_word(0x343, 2, 0, 3));
+            cpu.step().unwrap();
+            assert_eq!(cpu.reg(3), 128);
+        }
+    }
+
+    #[test]
     fn user_ecall_runs_a_supervisor_handler_and_returns_to_user_code() {
         let mut cpu = Cpu::new(256, 0);
         cpu.set_reg(1, 64); // MRET entry

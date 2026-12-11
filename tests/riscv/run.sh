@@ -9,6 +9,12 @@ fi
 upstream=$(cd -- "$1" && pwd)
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
+expected=$(< tests/riscv/upstream-revision)
+actual=$(git -C "$upstream" rev-parse --verify HEAD)
+if [[ "$actual" != "$expected" ]]; then
+    printf 'riscv-tests revision mismatch: expected %s, got %s\n' "$expected" "$actual" >&2
+    exit 2
+fi
 prefix=${RISCV_PREFIX:-riscv64-linux-gnu-}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

@@ -21,3 +21,16 @@ jobs:
         run: cargo +stable clippy --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test
+      - name: Test RV64 harness
+        run: cargo +stable test --example riscv-test
+      - name: Install RISC-V binutils
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binutils-riscv64-linux-gnu
+      - name: Run official RV64 integer and multiply tests
+        run: |
+          upstream="$RUNNER_TEMP/silicon-riscv-tests"
+          git init "$upstream"
+          git -C "$upstream" fetch --depth=1 https://github.com/riscv-software-src/riscv-tests.git "$(cat tests/riscv/upstream-revision)"
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          tests/riscv/run.sh "$upstream"

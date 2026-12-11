@@ -45,6 +45,15 @@ pub const REG_MSR: u64 = 6;
 /// Scratch register.
 pub const REG_SCR: u64 = 7;
 
+/// LSR bit: received data is ready to read.
+pub const LSR_DATA_READY: u8 = 0x01;
+/// LSR bit: input was dropped because the receive FIFO was full.
+pub const LSR_OVERRUN: u8 = 0x02;
+/// LSR bit: the transmit holding register can accept more bytes.
+pub const LSR_TX_EMPTY: u8 = 0x20;
+/// LSR bit: the transmitter is fully idle (nothing queued).
+pub const LSR_TX_IDLE: u8 = 0x40;
+
 /// Failure when a guest access lands outside the register window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UartError {
@@ -56,6 +65,7 @@ pub struct UartError {
 pub struct Uart {
     tx: VecDeque<u8>,
     rx: VecDeque<u8>,
+    overrun: bool,
 }
 
 impl Default for Uart {
@@ -69,6 +79,7 @@ impl Uart {
         Self {
             tx: VecDeque::new(),
             rx: VecDeque::new(),
+            overrun: false,
         }
     }
 
@@ -76,6 +87,7 @@ impl Uart {
     /// drops the byte when the receive FIFO is full.
     pub fn push_input(&mut self, byte: u8) -> bool {
         if self.rx.len() >= FIFO_CAPACITY {
+            self.overrun = true;
             return false;
         }
         self.rx.push_back(byte);
@@ -107,10 +119,34 @@ impl Uart {
         self.rx.len()
     }
 
+    /// Current line status. Reading LSR through [`Uart::read`] clears
+    /// the overrun bit, matching 16550 behaviour.
+    pub fn line_status(&self) -> u8 {
+        let mut status = 0;
+        if !self.rx.is_empty() {
+            status |= LSR_DATA_READY;
+        }
+        if self.overrun {
+            status |= LSR_OVERRUN;
+        }
+        if self.tx.len() < FIFO_CAPACITY {
+            status |= LSR_TX_EMPTY;
+        }
+        if self.tx.is_empty() {
+            status |= LSR_TX_IDLE;
+        }
+        status
+    }
+
     /// Read one MMIO register by offset from [`BASE_ADDRESS`].
     pub fn read(&mut self, offset: u64) -> Result<u8, UartError> {
         match offset {
             REG_DATA => Ok(self.rx.pop_front().unwrap_or(0)),
+            REG_LSR => {
+                let status = self.line_status();
+                self.overrun = false;
+                Ok(status)
+            }
             _ if offset < SIZE => Ok(0),
             _ => Err(UartError { offset }),
         }
@@ -155,6 +191,38 @@ mod tests {
         assert_eq!(uart.read(REG_DATA).unwrap(), b's');
         assert_eq!(uart.read(REG_DATA).unwrap(), b'\n');
         assert_eq!(uart.read(REG_DATA).unwrap(), 0);
+    }
+
+    #[test]
+    fn line_status_tracks_rx_and_tx() {
+        let mut uart = Uart::new();
+        assert_eq!(
+            uart.read(REG_LSR).unwrap(),
+            LSR_TX_EMPTY | LSR_TX_IDLE
+        );
+        uart.push_input(b'a');
+        uart.write(REG_DATA, b'b').unwrap();
+        assert_eq!(
+            uart.read(REG_LSR).unwrap(),
+            LSR_DATA_READY | LSR_TX_EMPTY
+        );
+        uart.read(REG_DATA).unwrap();
+        uart.drain_output();
+        assert_eq!(
+            uart.read(REG_LSR).unwrap(),
+            LSR_TX_EMPTY | LSR_TX_IDLE
+        );
+    }
+
+    #[test]
+    fn receive_overrun_sets_lsr_bit_until_read() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.push_input_bytes(&[7; FIFO_CAPACITY]), FIFO_CAPACITY);
+        assert!(!uart.push_input(8));
+        let status = uart.read(REG_LSR).unwrap();
+        assert_ne!(status & LSR_OVERRUN, 0);
+        assert_ne!(status & LSR_DATA_READY, 0);
+        assert_eq!(uart.read(REG_LSR).unwrap() & LSR_OVERRUN, 0);
     }
 
     #[test]

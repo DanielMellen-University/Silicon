@@ -223,6 +223,27 @@ impl Uart {
         status
     }
 
+    /// Whether `address` falls inside this device window.
+    pub fn contains(address: u64) -> bool {
+        (BASE_ADDRESS..BASE_ADDRESS + SIZE).contains(&address)
+    }
+
+    /// Read by absolute physical address, for bus decode callers.
+    pub fn read_at(&mut self, address: u64) -> Result<u8, UartError> {
+        let offset = address
+            .checked_sub(BASE_ADDRESS)
+            .ok_or(UartError { offset: address })?;
+        self.read(offset)
+    }
+
+    /// Write by absolute physical address, for bus decode callers.
+    pub fn write_at(&mut self, address: u64, value: u8) -> Result<(), UartError> {
+        let offset = address
+            .checked_sub(BASE_ADDRESS)
+            .ok_or(UartError { offset: address })?;
+        self.write(offset, value)
+    }
+
     /// Read one MMIO register by offset from [`BASE_ADDRESS`].
     pub fn read(&mut self, offset: u64) -> Result<u8, UartError> {
         match offset {
@@ -474,6 +495,21 @@ mod tests {
         assert_eq!(uart.read(REG_SCR).unwrap(), 0);
         assert_eq!(uart.divisor(), 1);
         assert!(!uart.interrupt_pending());
+    }
+
+    #[test]
+    fn absolute_addresses_decode_against_base() {
+        let mut uart = Uart::new();
+        assert!(Uart::contains(BASE_ADDRESS));
+        assert!(Uart::contains(BASE_ADDRESS + SIZE - 1));
+        assert!(!Uart::contains(BASE_ADDRESS + SIZE));
+        assert!(!Uart::contains(BASE_ADDRESS - 1));
+        uart.write_at(BASE_ADDRESS + REG_DATA, b'q').unwrap();
+        assert_eq!(uart.drain_output(), b"q");
+        uart.push_input(b'r');
+        assert_eq!(uart.read_at(BASE_ADDRESS + REG_DATA).unwrap(), b'r');
+        assert!(uart.read_at(BASE_ADDRESS - 1).is_err());
+        assert!(uart.write_at(BASE_ADDRESS + SIZE, 1).is_err());
     }
 
     #[test]

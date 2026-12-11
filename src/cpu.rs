@@ -9,7 +9,7 @@ use crate::{
     memory::{Memory, MemoryError},
 };
 
-/// Stop conditions of the unprivileged reference interpreter.
+/// Synchronous stop conditions reported by the reference interpreter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Trap {
     Memory(MemoryError),
@@ -295,6 +295,46 @@ mod tests {
 
     fn csr_word(csr: u32, op: u32, source: u32, destination: u32) -> u32 {
         csr << 20 | source << 15 | op << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn user_ecall_without_delegation_returns_through_machine_handler() {
+        let mut cpu = Cpu::new(256, 0);
+        cpu.set_reg(1, 64);
+        cpu.set_reg(2, 128);
+        for (address, instruction) in [
+            (0, csr_word(0x341, 1, 1, 0)),
+            (4, csr_word(0x305, 1, 2, 0)),
+            (8, 0x3020_0073),
+            (64, 0x0000_0073),
+            (68, 0x01b0_0513), // addi a0, zero, 27
+            (128, csr_word(0x342, 2, 0, 5)),
+            (132, csr_word(0x341, 2, 0, 6)),
+            (136, 0x0043_0313),
+            (140, csr_word(0x341, 1, 6, 0)),
+            (144, 0x3020_0073),
+        ] {
+            emit(&mut cpu, address, instruction);
+        }
+        for _ in 0..3 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::User,
+                to: Privilege::Machine,
+                cause: 8
+            }
+        );
+        assert_eq!(cpu.pc(), 128);
+        for _ in 0..6 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        assert_eq!(
+            (cpu.privilege(), cpu.reg(5), cpu.reg(10)),
+            (Privilege::User, 8, 27)
+        );
     }
 
     #[test]

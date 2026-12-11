@@ -9,3 +9,126 @@ pub enum Privilege {
     #[default]
     Machine = 3,
 }
+
+const SIE: u64 = 1 << 1;
+const MIE: u64 = 1 << 3;
+const SPIE: u64 = 1 << 5;
+const MPIE: u64 = 1 << 7;
+const SPP: u64 = 1 << 8;
+const MPP: u64 = 3 << 11;
+const MPRV: u64 = 1 << 17;
+const TSR: u64 = 1 << 22;
+const S_FIELDS: u64 = SIE | SPIE | SPP;
+const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TSR;
+const UXL64: u64 = 2 << 32;
+const SXL64: u64 = 2 << 34;
+const DELEGATED_EXCEPTIONS: u64 = 0x03ff; // Synchronous exception causes below machine ECALL.
+
+#[derive(Default)]
+pub(super) struct Csrs {
+    status: u64,
+    medeleg: u64,
+    mtvec: u64,
+    mscratch: u64,
+    mepc: u64,
+    mcause: u64,
+    mtval: u64,
+}
+
+fn vec_base_mode(value: u64) -> u64 {
+    if value & 3 > 1 { value & !3 } else { value }
+}
+
+impl Csrs {
+    fn read(&self, number: u32) -> Option<u64> {
+        Some(match number {
+            0x300 => self.status | UXL64 | SXL64,
+            0x302 => self.medeleg,
+            0x305 => self.mtvec,
+            0x340 => self.mscratch,
+            0x341 => self.mepc,
+            0x342 => self.mcause,
+            0x343 => self.mtval,
+            _ => return None,
+        })
+    }
+
+    fn write(&mut self, number: u32, value: u64) -> Option<()> {
+        match number {
+            0x300 => {
+                self.status = value & M_FIELDS;
+                if self.status & MPP == 2 << 11 {
+                    self.status &= !MPP;
+                }
+            }
+            0x302 => self.medeleg = value & DELEGATED_EXCEPTIONS,
+            0x305 => self.mtvec = vec_base_mode(value),
+            0x340 => self.mscratch = value,
+            0x341 => self.mepc = value & !3,
+            0x342 => self.mcause = value,
+            0x343 => self.mtval = value,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub(super) fn instruction(&mut self, mode: Privilege, word: u32, register: u64) -> Option<u64> {
+        let number = word >> 20;
+        let minimum = (number >> 8) & 3;
+        if (mode as u32) < minimum {
+            return None;
+        }
+        let funct = (word >> 12) & 7;
+        let source = (word >> 15) & 31;
+        let operand = if funct & 4 == 0 {
+            register
+        } else {
+            u64::from(source)
+        };
+        let old = self.read(number)?;
+        let update = match funct & 3 {
+            1 => Some(operand),
+            2 if source != 0 => Some(old | operand),
+            3 if source != 0 => Some(old & !operand),
+            2 | 3 => None,
+            _ => return None,
+        };
+        if let Some(value) = update {
+            if number >> 10 == 3 {
+                return None;
+            }
+            self.write(number, value)?;
+        }
+        Some(old)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn word(csr: u32, operation: u32, source: u32, destination: u32) -> u32 {
+        csr << 20 | source << 15 | operation << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn machine_only_csr_reads_and_updates_have_precise_permissions() {
+        let mut csrs = Csrs::default();
+        assert_eq!(
+            csrs.instruction(Privilege::Machine, word(0x340, 1, 1, 2), 11),
+            Some(0)
+        );
+        assert_eq!(
+            csrs.instruction(Privilege::Machine, word(0x340, 6, 4, 2), 0),
+            Some(11)
+        );
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, word(0x340, 1, 1, 2), 99),
+            None
+        );
+        assert_eq!(
+            csrs.instruction(Privilege::Machine, word(0x340, 2, 0, 2), 0),
+            Some(15)
+        );
+    }
+}

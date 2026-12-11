@@ -1,6 +1,7 @@
 mod alu;
 mod privilege;
 
+use privilege::Csrs;
 pub use privilege::Privilege;
 
 use crate::{
@@ -30,6 +31,7 @@ pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
     mode: Privilege,
+    csrs: Csrs,
     allow_misaligned_data: bool,
     pub memory: Memory,
 }
@@ -40,6 +42,7 @@ impl Cpu {
             registers: [0; 32],
             pc: entry,
             mode: Privilege::Machine,
+            csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory: Memory::new(memory_size),
         }
@@ -52,6 +55,7 @@ impl Cpu {
             registers: [0; 32],
             pc,
             mode: Privilege::Machine,
+            csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory,
         })
@@ -175,6 +179,11 @@ impl Cpu {
             0x0f if f3 <= 1 => None,
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
+            0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
+                self.csrs
+                    .instruction(self.mode, instruction, x)
+                    .ok_or(Trap::IllegalInstruction(instruction))?,
+            ),
             _ => return Err(Trap::IllegalInstruction(instruction)),
         };
         check_pc(next)?;

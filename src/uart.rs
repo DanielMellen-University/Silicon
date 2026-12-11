@@ -95,6 +95,7 @@ pub struct Uart {
     divisor: u16,
     mcr: u8,
     scr: u8,
+    dropped_tx: u64,
 }
 
 impl Default for Uart {
@@ -115,7 +116,18 @@ impl Uart {
             divisor: 1,
             mcr: 0,
             scr: 0,
+            dropped_tx: 0,
         }
+    }
+
+    /// Restore power-on state: FIFOs empty, interrupts off, divisor 1.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Guest transmit bytes dropped because the TX FIFO was full.
+    pub fn dropped_tx(&self) -> u64 {
+        self.dropped_tx
     }
 
     fn capacity(&self) -> usize {
@@ -243,6 +255,8 @@ impl Uart {
             REG_DATA => {
                 if self.tx.len() < self.capacity() {
                     self.tx.push_back(value);
+                } else {
+                    self.dropped_tx += 1;
                 }
                 Ok(())
             }
@@ -433,6 +447,33 @@ mod tests {
         uart.write(REG_MSR, 0xff).unwrap();
         assert_eq!(uart.read(REG_MSR).unwrap(), 0);
         assert_ne!(uart.read(REG_LSR).unwrap() & LSR_TX_IDLE, 0);
+    }
+
+    #[test]
+    fn full_tx_fifo_counts_dropped_bytes() {
+        let mut uart = Uart::new();
+        for _ in 0..FIFO_CAPACITY {
+            uart.write(REG_DATA, b'a').unwrap();
+        }
+        uart.write(REG_DATA, b'b').unwrap();
+        assert_eq!(uart.dropped_tx(), 1);
+        assert_eq!(uart.read(REG_LSR).unwrap() & LSR_TX_EMPTY, 0);
+    }
+
+    #[test]
+    fn reset_restores_power_on_state() {
+        let mut uart = Uart::new();
+        uart.push_input(b'a');
+        uart.write(REG_DATA, b'b').unwrap();
+        uart.write(REG_IER, IER_RX_READY).unwrap();
+        uart.write(REG_SCR, 0x5a).unwrap();
+        uart.reset();
+        assert_eq!(uart.input_len(), 0);
+        assert_eq!(uart.output_len(), 0);
+        assert_eq!(uart.read(REG_IER).unwrap(), 0);
+        assert_eq!(uart.read(REG_SCR).unwrap(), 0);
+        assert_eq!(uart.divisor(), 1);
+        assert!(!uart.interrupt_pending());
     }
 
     #[test]

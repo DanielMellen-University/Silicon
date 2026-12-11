@@ -446,6 +446,57 @@ fn set_high(word: u64, value: u32) -> u64 {
     (word & 0xffff_ffff) | (u64::from(value) << 32)
 }
 
+impl VirtioBlk {
+    /// Completed read requests (direct or via the queue).
+    pub fn read_count(&self) -> u64 {
+        self.reads
+    }
+
+    /// Completed write requests.
+    pub fn write_count(&self) -> u64 {
+        self.writes
+    }
+
+    /// Completed flush requests.
+    pub fn flush_count(&self) -> u64 {
+        self.flushes
+    }
+
+    /// Execute one block request against `data`, returning the virtio
+    /// status byte ([`STATUS_OK`], [`STATUS_IOERR`], or [`STATUS_UNSUPP`])
+    /// instead of a `Result`, matching what the guest sees.
+    ///
+    /// For [`REQ_IN`], sectors are copied into `data`; for [`REQ_OUT`],
+    /// sectors are copied out of `data`. `data` must hold a whole number
+    /// of sectors. [`REQ_FLUSH`] ignores `sector` and `data`.
+    pub fn process_request(&mut self, req_type: u32, sector: u64, data: &mut [u8]) -> u8 {
+        match req_type {
+            REQ_IN => match self.read_sectors(sector, data) {
+                Ok(()) => {
+                    self.reads += 1;
+                    STATUS_OK
+                }
+                Err(_) => STATUS_IOERR,
+            },
+            REQ_OUT => {
+                let bytes = data.to_vec();
+                match self.write_sectors(sector, &bytes) {
+                    Ok(()) => {
+                        self.writes += 1;
+                        STATUS_OK
+                    }
+                    Err(_) => STATUS_IOERR,
+                }
+            }
+            REQ_FLUSH => {
+                self.flushes += 1;
+                STATUS_OK
+            }
+            _ => STATUS_UNSUPP,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +672,33 @@ mod tests {
         disk.write_reg(reg::INTERRUPT_ACK, INTERRUPT_USED_RING);
         assert_eq!(disk.interrupt_status(), INTERRUPT_CONFIG);
         assert_eq!(disk.read_reg(reg::INTERRUPT_STATUS), INTERRUPT_CONFIG);
+    }
+
+    #[test]
+    fn process_request_read_write_flush() {
+        let mut disk = VirtioBlk::new_sectors(4);
+        let mut data = vec![0xA5; SECTOR_SIZE];
+        assert_eq!(disk.process_request(REQ_OUT, 3, &mut data), STATUS_OK);
+        let mut buf = vec![0; SECTOR_SIZE];
+        assert_eq!(disk.process_request(REQ_IN, 3, &mut buf), STATUS_OK);
+        assert_eq!(buf, data);
+        assert_eq!(disk.process_request(REQ_FLUSH, 0, &mut []), STATUS_OK);
+        assert_eq!(
+            (disk.read_count(), disk.write_count(), disk.flush_count()),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn process_request_errors_map_to_status_bytes() {
+        let mut disk = VirtioBlk::new_sectors(2);
+        let mut buf = vec![0; SECTOR_SIZE];
+        assert_eq!(disk.process_request(REQ_IN, 2, &mut buf), STATUS_IOERR);
+        assert_eq!(disk.process_request(REQ_OUT, 99, &mut buf), STATUS_IOERR);
+        assert_eq!(disk.process_request(REQ_GET_ID, 0, &mut buf), STATUS_UNSUPP);
+        assert_eq!(disk.process_request(1234, 0, &mut buf), STATUS_UNSUPP);
+        disk.set_read_only(true);
+        assert_eq!(disk.process_request(REQ_OUT, 0, &mut buf), STATUS_IOERR);
+        assert_eq!(disk.process_request(REQ_IN, 0, &mut buf), STATUS_OK);
     }
 }

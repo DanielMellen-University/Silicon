@@ -26,6 +26,7 @@ impl From<MemoryError> for Trap {
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
+    allow_misaligned_data: bool,
     pub memory: Memory,
 }
 
@@ -34,6 +35,7 @@ impl Cpu {
         Self {
             registers: [0; 32],
             pc: entry,
+            allow_misaligned_data: false,
             memory: Memory::new(memory_size),
         }
     }
@@ -44,8 +46,17 @@ impl Cpu {
         Ok(Self {
             registers: [0; 32],
             pc,
+            allow_misaligned_data: false,
             memory,
         })
+    }
+
+    /// Let ordinary loads and stores access unaligned bytes in flat RAM.
+    ///
+    /// The default traps instead. Instruction alignment is unchanged.
+    pub fn with_misaligned_data(mut self) -> Self {
+        self.allow_misaligned_data = true;
+        self
     }
 
     pub fn pc(&self) -> u64 {
@@ -91,7 +102,9 @@ impl Cpu {
                     _ => return Err(Trap::IllegalInstruction(instruction)),
                 };
                 let address = x.wrapping_add(imm_i);
-                check_data(address, size)?;
+                if !self.allow_misaligned_data {
+                    check_data(address, size)?;
+                }
                 let mut bytes = [0; 8];
                 bytes[..size].copy_from_slice(self.memory.read(address, size)?);
                 let raw = u64::from_le_bytes(bytes);
@@ -106,7 +119,9 @@ impl Cpu {
                 let size = 1_usize << f3;
                 let offset = sx(((instruction >> 25) << 5) | ((instruction >> 7) & 31), 12);
                 let address = x.wrapping_add(offset);
-                check_data(address, size)?;
+                if !self.allow_misaligned_data {
+                    check_data(address, size)?;
+                }
                 self.memory.write(address, &y.to_le_bytes()[..size])?;
                 None
             }
@@ -145,7 +160,8 @@ impl Cpu {
                 }
                 None
             }
-            0x0f if f3 == 0 => None, // Memory is synchronous in the reference interpreter.
+            // Memory is synchronous, and each fetch reads RAM directly.
+            0x0f if f3 <= 1 => None,
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
             _ => return Err(Trap::IllegalInstruction(instruction)),
@@ -248,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unaligned_store_past_ram_traps_without_a_partial_write() {
+        let mut cpu = Cpu::new(16, 0).with_misaligned_data();
+        cpu.set_reg(1, 13);
+        cpu.set_reg(2, u64::MAX);
+        cpu.memory.write(0, &0x0020_b023_u32.to_le_bytes()).unwrap(); // sd x2, 0(x1)
+        assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
+        assert_eq!(cpu.pc(), 0);
+        assert_eq!(cpu.memory.read(13, 3).unwrap(), &[0; 3]);
+    }
+
+    #[test]
     fn executes_a_hand_encoded_elf_through_fetch_decode_and_trap() {
         let bytes = crate::elf::tests::elf(&[
             0x0060_0093, // addi x1, x0, 6
@@ -289,7 +316,7 @@ mod tests {
         cpu.set_reg(1, 99);
         for (instruction, expected) in [
             (0x0200_909b_u32, Trap::IllegalInstruction(0x0200_909b)), // SLLIW with shamt 32.
-            (0x0000_100f, Trap::IllegalInstruction(0x0000_100f)),     // FENCE.I not in base I.
+            (0x0000_200f, Trap::IllegalInstruction(0x0000_200f)),     // FENCE.I not in base I.
             (0x0000_0073, Trap::EnvironmentCall),
         ] {
             cpu.memory.write(0, &instruction.to_le_bytes()).unwrap();

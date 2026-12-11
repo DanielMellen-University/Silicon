@@ -93,6 +93,8 @@ pub struct Uart {
     fifo_enabled: bool,
     lcr: u8,
     divisor: u16,
+    mcr: u8,
+    scr: u8,
 }
 
 impl Default for Uart {
@@ -111,6 +113,8 @@ impl Uart {
             fifo_enabled: true,
             lcr: 0,
             divisor: 1,
+            mcr: 0,
+            scr: 0,
         }
     }
 
@@ -215,6 +219,9 @@ impl Uart {
             REG_IER if self.dlab() => Ok((self.divisor >> 8) as u8),
             REG_IER => Ok(self.ier),
             REG_LCR => Ok(self.lcr),
+            REG_MCR => Ok(self.mcr),
+            REG_MSR => Ok(0),
+            REG_SCR => Ok(self.scr),
             REG_IIR_FCR => Ok(self.interrupt_id()),
             REG_LSR => {
                 let status = self.line_status();
@@ -254,6 +261,15 @@ impl Uart {
                 self.divisor = (self.divisor & 0x00ff) | (u16::from(value) << 8);
                 Ok(())
             }
+            REG_MCR => {
+                self.mcr = value;
+                Ok(())
+            }
+            REG_SCR => {
+                self.scr = value;
+                Ok(())
+            }
+            REG_LSR | REG_MSR => Ok(()),
             REG_LCR => {
                 self.lcr = value;
                 Ok(())
@@ -403,6 +419,20 @@ mod tests {
         uart.write(REG_LCR, 0x03).unwrap();
         uart.write(REG_DATA, b'z').unwrap();
         assert_eq!(uart.drain_output(), b"z");
+    }
+
+    #[test]
+    fn scratch_and_modem_registers_behave() {
+        let mut uart = Uart::new();
+        uart.write(REG_SCR, 0xa5).unwrap();
+        uart.write(REG_MCR, 0x03).unwrap();
+        assert_eq!(uart.read(REG_SCR).unwrap(), 0xa5);
+        assert_eq!(uart.read(REG_MCR).unwrap(), 0x03);
+        assert_eq!(uart.read(REG_MSR).unwrap(), 0);
+        uart.write(REG_LSR, 0xff).unwrap();
+        uart.write(REG_MSR, 0xff).unwrap();
+        assert_eq!(uart.read(REG_MSR).unwrap(), 0);
+        assert_ne!(uart.read(REG_LSR).unwrap() & LSR_TX_IDLE, 0);
     }
 
     #[test]

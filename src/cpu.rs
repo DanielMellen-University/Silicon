@@ -145,7 +145,8 @@ impl Cpu {
                 }
                 None
             }
-            0x0f if f3 == 0 => None, // Memory is synchronous in the reference interpreter.
+            // Memory is synchronous, and each fetch reads RAM directly.
+            0x0f if f3 <= 1 => None,
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
             _ => return Err(Trap::IllegalInstruction(instruction)),
@@ -289,7 +290,7 @@ mod tests {
         cpu.set_reg(1, 99);
         for (instruction, expected) in [
             (0x0200_909b_u32, Trap::IllegalInstruction(0x0200_909b)), // SLLIW with shamt 32.
-            (0x0000_100f, Trap::IllegalInstruction(0x0000_100f)),     // FENCE.I not in base I.
+            (0x0000_200f, Trap::IllegalInstruction(0x0000_200f)),     // FENCE.I not in base I.
             (0x0000_0073, Trap::EnvironmentCall),
         ] {
             cpu.memory.write(0, &instruction.to_le_bytes()).unwrap();

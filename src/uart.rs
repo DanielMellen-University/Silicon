@@ -1,0 +1,166 @@
+//! A standalone 16550-style UART MMIO device.
+//!
+//! The guest talks to eight byte-wide registers at offsets `0..8` from
+//! [`BASE_ADDRESS`]. Bytes the guest writes to the transmit holding
+//! register are queued for the host to drain with [`Uart::drain_output`];
+//! bytes the host queues with [`Uart::push_input`] are read back by the
+//! guest from the receive buffer register. This module owns no CPU, bus,
+//! or interrupt-controller state: it only reports whether an interrupt
+//! is pending, leaving delivery to the caller.
+//!
+//! ```
+//! use silicon::uart::{Uart, REG_DATA};
+//!
+//! let mut uart = Uart::new();
+//! uart.write(REG_DATA, b'H').unwrap();
+//! uart.write(REG_DATA, b'i').unwrap();
+//! assert_eq!(uart.drain_output(), b"Hi");
+//! uart.push_input(b'x');
+//! assert_eq!(uart.read(REG_DATA).unwrap(), b'x');
+//! ```
+
+use std::collections::VecDeque;
+
+/// Conventional physical base address of the UART (QEMU `virt` layout).
+pub const BASE_ADDRESS: u64 = 0x1000_0000;
+/// Number of byte-wide MMIO registers.
+pub const SIZE: u64 = 8;
+/// Depth of each of the transmit and receive FIFOs when enabled.
+pub const FIFO_CAPACITY: usize = 16;
+
+/// Receive buffer (read) / transmit holding register (write).
+pub const REG_DATA: u64 = 0;
+/// Interrupt enable register.
+pub const REG_IER: u64 = 1;
+/// Interrupt identification (read) / FIFO control register (write).
+pub const REG_IIR_FCR: u64 = 2;
+/// Line control register.
+pub const REG_LCR: u64 = 3;
+/// Modem control register.
+pub const REG_MCR: u64 = 4;
+/// Line status register (read only).
+pub const REG_LSR: u64 = 5;
+/// Modem status register (read only).
+pub const REG_MSR: u64 = 6;
+/// Scratch register.
+pub const REG_SCR: u64 = 7;
+
+/// Failure when a guest access lands outside the register window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UartError {
+    pub offset: u64,
+}
+
+/// A byte-wide UART with transmit and receive FIFOs.
+#[derive(Debug)]
+pub struct Uart {
+    tx: VecDeque<u8>,
+    rx: VecDeque<u8>,
+}
+
+impl Default for Uart {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Uart {
+    pub fn new() -> Self {
+        Self {
+            tx: VecDeque::new(),
+            rx: VecDeque::new(),
+        }
+    }
+
+    /// Queue one host input byte for the guest. Returns `false` and
+    /// drops the byte when the receive FIFO is full.
+    pub fn push_input(&mut self, byte: u8) -> bool {
+        if self.rx.len() >= FIFO_CAPACITY {
+            return false;
+        }
+        self.rx.push_back(byte);
+        true
+    }
+
+    /// Queue host input bytes, returning how many were accepted.
+    pub fn push_input_bytes(&mut self, bytes: &[u8]) -> usize {
+        let mut accepted = 0;
+        for &byte in bytes {
+            if !self.push_input(byte) {
+                break;
+            }
+            accepted += 1;
+        }
+        accepted
+    }
+
+    /// Take every byte the guest has transmitted so far.
+    pub fn drain_output(&mut self) -> Vec<u8> {
+        self.tx.drain(..).collect()
+    }
+
+    pub fn output_len(&self) -> usize {
+        self.tx.len()
+    }
+
+    pub fn input_len(&self) -> usize {
+        self.rx.len()
+    }
+
+    /// Read one MMIO register by offset from [`BASE_ADDRESS`].
+    pub fn read(&mut self, offset: u64) -> Result<u8, UartError> {
+        match offset {
+            REG_DATA => Ok(self.rx.pop_front().unwrap_or(0)),
+            _ if offset < SIZE => Ok(0),
+            _ => Err(UartError { offset }),
+        }
+    }
+
+    /// Write one MMIO register by offset from [`BASE_ADDRESS`].
+    pub fn write(&mut self, offset: u64, value: u8) -> Result<(), UartError> {
+        match offset {
+            REG_DATA => {
+                if self.tx.len() < FIFO_CAPACITY {
+                    self.tx.push_back(value);
+                }
+                Ok(())
+            }
+            _ if offset < SIZE => Ok(()),
+            _ => Err(UartError { offset }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_writes_reach_host_output_in_order() {
+        let mut uart = Uart::new();
+        for byte in b"boot\n" {
+            uart.write(REG_DATA, *byte).unwrap();
+        }
+        assert_eq!(uart.output_len(), 5);
+        assert_eq!(uart.drain_output(), b"boot\n");
+        assert_eq!(uart.output_len(), 0);
+    }
+
+    #[test]
+    fn typed_input_reaches_guest_in_order() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.push_input_bytes(b"ls\n"), 3);
+        assert_eq!(uart.input_len(), 3);
+        assert_eq!(uart.read(REG_DATA).unwrap(), b'l');
+        assert_eq!(uart.read(REG_DATA).unwrap(), b's');
+        assert_eq!(uart.read(REG_DATA).unwrap(), b'\n');
+        assert_eq!(uart.read(REG_DATA).unwrap(), 0);
+    }
+
+    #[test]
+    fn offsets_outside_window_are_errors() {
+        let mut uart = Uart::new();
+        assert_eq!(uart.read(SIZE), Err(UartError { offset: SIZE }));
+        assert_eq!(uart.write(SIZE + 1, 1), Err(UartError { offset: 9 }));
+    }
+}

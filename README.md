@@ -26,8 +26,32 @@ A breakpoint, environment call, illegal instruction, or failed access returns
 a trap to the caller, without advancing the program counter.
 
 There are no devices, privileged modes, C-extension compressed instructions,
-or JIT yet. The official riscv-tests runner is the next backlog item; the
-current tests use hand-encoded instructions and an in-memory ELF fixture.
+or JIT yet. The interpreter supports `FENCE.I` alongside RV64IM and traps
+unaligned data accesses by default. The test environment opts into unaligned
+data loads and stores; instruction addresses must still be 4-byte aligned.
+
+## Upstream RV64 tests
+
+CI runs the 55 `rv64ui` and 13 `rv64um` assembly files from the pinned
+[riscv-tests](https://github.com/riscv-software-src/riscv-tests) revision.
+The upstream instructions and assertions are unchanged. Our small test
+environment replaces the privileged bootstrap and signaling with a checked
+guest exit, so these tests do not cover privileged modes or virtual memory.
+
+To reproduce on Linux, install Rust stable, Git, a C preprocessor (`cc`),
+and `binutils-riscv64-linux-gnu` on Debian or Ubuntu. From this repository:
+
+```sh
+upstream=$(mktemp -d)
+git init "$upstream"
+git -C "$upstream" fetch --depth=1 https://github.com/riscv-software-src/riscv-tests.git "$(cat tests/riscv/upstream-revision)"
+git -C "$upstream" checkout --detach FETCH_HEAD
+tests/riscv/run.sh "$upstream"
+```
+
+Set `RISCV_PREFIX` if the cross assembler and linker use a different
+prefix, and `HOST_CC` to choose a different preprocessor. No RISC-V host,
+kernel or C library is needed.
 
 ## License
 

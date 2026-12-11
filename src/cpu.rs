@@ -264,6 +264,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unaligned_store_past_ram_traps_without_a_partial_write() {
+        let mut cpu = Cpu::new(16, 0).with_misaligned_data();
+        cpu.set_reg(1, 13);
+        cpu.set_reg(2, u64::MAX);
+        cpu.memory.write(0, &0x0020_b023_u32.to_le_bytes()).unwrap(); // sd x2, 0(x1)
+        assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
+        assert_eq!(cpu.pc(), 0);
+        assert_eq!(cpu.memory.read(13, 3).unwrap(), &[0; 3]);
+    }
+
+    #[test]
     fn executes_a_hand_encoded_elf_through_fetch_decode_and_trap() {
         let bytes = crate::elf::tests::elf(&[
             0x0060_0093, // addi x1, x0, 6

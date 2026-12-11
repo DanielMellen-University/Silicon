@@ -82,6 +82,38 @@ impl Csrs {
         Some((to, self.sepc))
     }
 
+    pub(super) fn take_exception(
+        &mut self,
+        from: Privilege,
+        cause: u64,
+        epc: u64,
+        value: u64,
+    ) -> (Privilege, u64) {
+        let target = if from != Privilege::Machine && (self.medeleg >> cause) & 1 != 0 {
+            self.sepc = epc & !3;
+            self.scause = cause;
+            self.stval = value;
+            let interrupt_stack = if self.status & SIE != 0 { SPIE } else { 0 };
+            let previous_mode = if from == Privilege::Supervisor {
+                SPP
+            } else {
+                0
+            };
+            self.status = (self.status & !(SIE | SPIE | SPP)) | interrupt_stack | previous_mode;
+            (Privilege::Supervisor, self.stvec)
+        } else {
+            self.mepc = epc & !3;
+            self.mcause = cause;
+            self.mtval = value;
+            let interrupt_stack = if self.status & MIE != 0 { MPIE } else { 0 };
+            self.status =
+                (self.status & !(MIE | MPIE | MPP)) | interrupt_stack | ((from as u64) << 11);
+            (Privilege::Machine, self.mtvec)
+        };
+        // Synchronous exceptions use BASE even when MODE says vectored.
+        (target.0, target.1 & !3)
+    }
+
     fn read(&self, number: u32) -> Option<u64> {
         Some(match number {
             0x100 => (self.status & S_FIELDS) | UXL64,

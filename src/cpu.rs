@@ -26,6 +26,17 @@ impl From<MemoryError> for Trap {
     }
 }
 
+/// Outcome when the hart handles synchronous exceptions architecturally.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HartStep {
+    Retired,
+    TookException {
+        from: Privilege,
+        to: Privilege,
+        cause: u64,
+    },
+}
+
 /// A single RV64 hart with flat RAM and no devices.
 pub struct Cpu {
     registers: [u64; 32],
@@ -85,6 +96,47 @@ impl Cpu {
     pub fn set_reg(&mut self, index: usize, value: u64) {
         if index != 0 {
             self.registers[index] = value;
+        }
+    }
+
+    /// Execute one instruction, routing any synchronous exception into a guest handler.
+    pub fn step_hart(&mut self) -> HartStep {
+        match self.step() {
+            Ok(()) => HartStep::Retired,
+            Err(trap) => {
+                let from = self.mode;
+                let (cause, value) = self.exception_details(trap);
+                let (to, entry) = self.csrs.take_exception(from, cause, self.pc, value);
+                self.mode = to;
+                self.pc = entry;
+                HartStep::TookException { from, to, cause }
+            }
+        }
+    }
+
+    fn exception_details(&self, trap: Trap) -> (u64, u64) {
+        let opcode = || {
+            self.memory
+                .read(self.pc, 4)
+                .ok()
+                .map(|bytes| bytes[0] & 0x7f)
+        };
+        match trap {
+            Trap::MisalignedInstruction(address) => (0, address),
+            Trap::Memory(error) => {
+                let cause = match opcode() {
+                    Some(0x23) => 7,
+                    Some(_) => 5,
+                    None => 1,
+                };
+                (cause, error.address)
+            }
+            Trap::IllegalInstruction(word) => (2, u64::from(word)),
+            Trap::Breakpoint => (3, self.pc),
+            Trap::MisalignedData { address, .. } => {
+                (if opcode() == Some(0x23) { 6 } else { 4 }, address)
+            }
+            Trap::EnvironmentCall => (8 + self.mode as u64, 0),
         }
     }
 
@@ -243,6 +295,30 @@ mod tests {
 
     fn csr_word(csr: u32, op: u32, source: u32, destination: u32) -> u32 {
         csr << 20 | source << 15 | op << 12 | destination << 7 | 0x73
+    }
+
+    #[test]
+    fn machine_calls_cannot_be_delegated_and_save_the_faulting_pc() {
+        let mut cpu = Cpu::new(128, 0);
+        cpu.set_reg(1, 65); // vectored mtvec, but synchronous exceptions go to BASE
+        cpu.set_reg(2, u64::MAX);
+        emit(&mut cpu, 0, csr_word(0x305, 1, 1, 0));
+        emit(&mut cpu, 4, csr_word(0x302, 1, 2, 0));
+        emit(&mut cpu, 8, 0x0000_0073);
+        emit(&mut cpu, 64, csr_word(0x341, 2, 0, 3));
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert_eq!(
+            cpu.step_hart(),
+            HartStep::TookException {
+                from: Privilege::Machine,
+                to: Privilege::Machine,
+                cause: 11
+            }
+        );
+        assert_eq!(cpu.pc(), 64);
+        cpu.step().unwrap();
+        assert_eq!(cpu.reg(3), 8);
     }
 
     #[test]

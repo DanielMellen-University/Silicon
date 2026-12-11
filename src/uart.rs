@@ -131,11 +131,7 @@ impl Uart {
     }
 
     fn capacity(&self) -> usize {
-        if self.fifo_enabled {
-            FIFO_CAPACITY
-        } else {
-            1
-        }
+        if self.fifo_enabled { FIFO_CAPACITY } else { 1 }
     }
 
     /// Queue one host input byte for the guest. Returns `false` and
@@ -348,22 +344,13 @@ mod tests {
     #[test]
     fn line_status_tracks_rx_and_tx() {
         let mut uart = Uart::new();
-        assert_eq!(
-            uart.read(REG_LSR).unwrap(),
-            LSR_TX_EMPTY | LSR_TX_IDLE
-        );
+        assert_eq!(uart.read(REG_LSR).unwrap(), LSR_TX_EMPTY | LSR_TX_IDLE);
         uart.push_input(b'a');
         uart.write(REG_DATA, b'b').unwrap();
-        assert_eq!(
-            uart.read(REG_LSR).unwrap(),
-            LSR_DATA_READY | LSR_TX_EMPTY
-        );
+        assert_eq!(uart.read(REG_LSR).unwrap(), LSR_DATA_READY | LSR_TX_EMPTY);
         uart.read(REG_DATA).unwrap();
         uart.drain_output();
-        assert_eq!(
-            uart.read(REG_LSR).unwrap(),
-            LSR_TX_EMPTY | LSR_TX_IDLE
-        );
+        assert_eq!(uart.read(REG_LSR).unwrap(), LSR_TX_EMPTY | LSR_TX_IDLE);
     }
 
     #[test]

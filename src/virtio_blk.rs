@@ -1068,4 +1068,131 @@ mod tests {
         // Nothing new: a second pass completes zero requests.
         assert_eq!(disk.process_queue(&mut mem).unwrap(), 0);
     }
+
+    #[test]
+    fn queue_write_request_lands_on_disk() {
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        // Data descriptor is device-readable for writes.
+        put_desc(
+            &mut mem,
+            0,
+            1,
+            Descriptor {
+                addr: 0x1000,
+                len: SECTOR_SIZE as u32,
+                flags: DESC_F_NEXT,
+                next: 2,
+            },
+        );
+        mem[0x1000..0x1000 + SECTOR_SIZE].fill(0x3C);
+        submit(&mut mem, REQ_OUT, 6);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert_eq!(mem[0x1400], STATUS_OK);
+        let mut buf = [0; SECTOR_SIZE];
+        disk.read_sectors(6, &mut buf).unwrap();
+        assert_eq!(buf, [0x3C; SECTOR_SIZE]);
+        assert_eq!(disk.write_count(), 1);
+        // Used length for a write is just the status byte.
+        assert_eq!(u32::from_le_bytes(mem[0x808..0x80c].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn queue_flush_and_error_status_bytes() {
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        // Flush: header chained straight to the status descriptor.
+        put_desc(
+            &mut mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0xc00,
+                len: 16,
+                flags: DESC_F_NEXT,
+                next: 2,
+            },
+        );
+        submit(&mut mem, REQ_FLUSH, 0);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert_eq!(mem[0x1400], STATUS_OK);
+        assert_eq!(disk.flush_count(), 1);
+
+        // Out-of-range read reports IOERR in the status byte, still
+        // completes in the used ring, and writes no data.
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        mem[0x1000] = 0xEE;
+        submit(&mut mem, REQ_IN, 8);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert_eq!(mem[0x1400], STATUS_IOERR);
+        assert_eq!(mem[0x1000], 0xEE);
+    }
+
+    #[test]
+    fn queue_no_interrupt_flag_and_malformed_chain() {
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        mem[0x400..0x402].copy_from_slice(&1u16.to_le_bytes()); // NO_INTERRUPT
+        submit(&mut mem, REQ_IN, 0);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert_eq!(disk.interrupt_status(), 0);
+
+        // A chain whose status descriptor is not writable is malformed:
+        // the device flags FAILED instead of completing the request.
+        let mut mem = vec![0; 8192];
+        let mut disk = queue_disk(&mut mem);
+        put_desc(
+            &mut mem,
+            0,
+            2,
+            Descriptor {
+                addr: 0x1400,
+                len: 1,
+                flags: 0,
+                next: 0,
+            },
+        );
+        submit(&mut mem, REQ_IN, 0);
+        assert_eq!(disk.process_queue(&mut mem), Err(BlkError::MalformedQueue));
+        assert_eq!(disk.status() & status::FAILED, status::FAILED);
+    }
+
+    #[test]
+    fn queue_scatters_read_across_data_descriptors() {
+        let mut mem = vec![0; 16384];
+        let mut disk = queue_disk(&mut mem);
+        // Two half-sector data buffers at 0x1000 and 0x2000.
+        put_desc(
+            &mut mem,
+            0,
+            1,
+            Descriptor {
+                addr: 0x1000,
+                len: 256,
+                flags: DESC_F_NEXT | DESC_F_WRITE,
+                next: 3,
+            },
+        );
+        put_desc(
+            &mut mem,
+            0,
+            3,
+            Descriptor {
+                addr: 0x2000,
+                len: 256,
+                flags: DESC_F_NEXT | DESC_F_WRITE,
+                next: 2,
+            },
+        );
+        let mut sector = [0u8; SECTOR_SIZE];
+        sector[..256].fill(0x11);
+        sector[256..].fill(0x22);
+        disk.write_sectors(1, &sector).unwrap();
+        submit(&mut mem, REQ_IN, 1);
+        assert_eq!(disk.process_queue(&mut mem).unwrap(), 1);
+        assert!(mem[0x1000..0x1100].iter().all(|&b| b == 0x11));
+        assert!(mem[0x2000..0x2100].iter().all(|&b| b == 0x22));
+        assert_eq!(mem[0x1400], STATUS_OK);
+    }
 }

@@ -1,4 +1,7 @@
 mod alu;
+mod privilege;
+
+pub use privilege::Privilege;
 
 use crate::{
     elf::{ElfError, load_elf},
@@ -26,6 +29,7 @@ impl From<MemoryError> for Trap {
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
+    mode: Privilege,
     allow_misaligned_data: bool,
     pub memory: Memory,
 }
@@ -35,6 +39,7 @@ impl Cpu {
         Self {
             registers: [0; 32],
             pc: entry,
+            mode: Privilege::Machine,
             allow_misaligned_data: false,
             memory: Memory::new(memory_size),
         }
@@ -46,6 +51,7 @@ impl Cpu {
         Ok(Self {
             registers: [0; 32],
             pc,
+            mode: Privilege::Machine,
             allow_misaligned_data: false,
             memory,
         })
@@ -57,6 +63,11 @@ impl Cpu {
     pub fn with_misaligned_data(mut self) -> Self {
         self.allow_misaligned_data = true;
         self
+    }
+
+    /// Privilege the next instruction will execute with.
+    pub fn privilege(&self) -> Privilege {
+        self.mode
     }
 
     pub fn pc(&self) -> u64 {
@@ -196,6 +207,16 @@ fn sx(value: u32, bits: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_and_elf_harts_start_in_machine_mode() {
+        assert_eq!(Cpu::new(0, 0).privilege(), Privilege::Machine);
+        let blob = crate::elf::tests::elf(&[0x0000_0013]);
+        assert_eq!(
+            Cpu::from_elf(&blob, 64).unwrap().privilege(),
+            Privilege::Machine
+        );
+    }
 
     #[test]
     fn branches_jumps_and_sign_extended_upper_immediates() {

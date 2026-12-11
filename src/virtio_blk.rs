@@ -497,6 +497,107 @@ impl VirtioBlk {
     }
 }
 
+/// Descriptor flag: another descriptor follows via `next`.
+pub const DESC_F_NEXT: u16 = 1;
+/// Descriptor flag: the buffer is device-writable (guest-readable).
+pub const DESC_F_WRITE: u16 = 2;
+/// Descriptor flag: the buffer holds an indirect descriptor table.
+/// Indirect descriptors are rejected by this device.
+pub const DESC_F_INDIRECT: u16 = 4;
+
+/// One virtqueue descriptor: a guest buffer plus chain links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Descriptor {
+    pub addr: u64,
+    pub len: u32,
+    pub flags: u16,
+    pub next: u16,
+}
+
+impl Descriptor {
+    /// Whether the device may write into this buffer.
+    pub fn is_writable(&self) -> bool {
+        self.flags & DESC_F_WRITE != 0
+    }
+}
+
+fn guest_slice<'a>(mem: &'a [u8], addr: u64, len: usize) -> Result<&'a [u8], BlkError> {
+    let start = usize::try_from(addr).map_err(|_| BlkError::GuestMemoryOutOfBounds)?;
+    let end = start
+        .checked_add(len)
+        .ok_or(BlkError::GuestMemoryOutOfBounds)?;
+    mem.get(start..end).ok_or(BlkError::GuestMemoryOutOfBounds)
+}
+
+fn guest_slice_mut<'a>(mem: &'a mut [u8], addr: u64, len: usize) -> Result<&'a mut [u8], BlkError> {
+    let start = usize::try_from(addr).map_err(|_| BlkError::GuestMemoryOutOfBounds)?;
+    let end = start
+        .checked_add(len)
+        .ok_or(BlkError::GuestMemoryOutOfBounds)?;
+    mem.get_mut(start..end)
+        .ok_or(BlkError::GuestMemoryOutOfBounds)
+}
+
+fn read_u16(mem: &[u8], addr: u64) -> Result<u16, BlkError> {
+    let bytes = guest_slice(mem, addr, 2)?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn write_u16(mem: &mut [u8], addr: u64, value: u16) -> Result<(), BlkError> {
+    guest_slice_mut(mem, addr, 2)?.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_u32(mem: &mut [u8], addr: u64, value: u32) -> Result<(), BlkError> {
+    guest_slice_mut(mem, addr, 4)?.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+/// Read descriptor `index` from the table at `table_addr` in guest memory.
+/// Each entry is 16 bytes: addr u64, len u32, flags u16, next u16.
+pub fn read_descriptor(mem: &[u8], table_addr: u64, index: u16) -> Result<Descriptor, BlkError> {
+    let base = table_addr + u64::from(index) * 16;
+    let bytes = guest_slice(mem, base, 16)?;
+    Ok(Descriptor {
+        addr: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        len: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        flags: u16::from_le_bytes(bytes[12..14].try_into().unwrap()),
+        next: u16::from_le_bytes(bytes[14..16].try_into().unwrap()),
+    })
+}
+
+/// Follow the descriptor chain starting at `head`, rejecting loops,
+/// out-of-range indices, and indirect descriptors.
+pub fn collect_chain(
+    mem: &[u8],
+    table_addr: u64,
+    head: u16,
+    queue_num: u32,
+) -> Result<Vec<Descriptor>, BlkError> {
+    if queue_num == 0 || u32::from(head) >= queue_num {
+        return Err(BlkError::MalformedQueue);
+    }
+    let mut chain = Vec::new();
+    let mut index = head;
+    loop {
+        if chain.len() >= queue_num as usize {
+            return Err(BlkError::MalformedQueue);
+        }
+        let desc = read_descriptor(mem, table_addr, index)?;
+        if desc.flags & DESC_F_INDIRECT != 0 {
+            return Err(BlkError::MalformedQueue);
+        }
+        chain.push(desc);
+        if desc.flags & DESC_F_NEXT == 0 {
+            return Ok(chain);
+        }
+        if u32::from(desc.next) >= queue_num {
+            return Err(BlkError::MalformedQueue);
+        }
+        index = desc.next;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +801,106 @@ mod tests {
         disk.set_read_only(true);
         assert_eq!(disk.process_request(REQ_OUT, 0, &mut buf), STATUS_IOERR);
         assert_eq!(disk.process_request(REQ_IN, 0, &mut buf), STATUS_OK);
+    }
+
+    fn put_desc(mem: &mut [u8], table: usize, index: usize, desc: Descriptor) {
+        let base = table + index * 16;
+        mem[base..base + 8].copy_from_slice(&desc.addr.to_le_bytes());
+        mem[base + 8..base + 12].copy_from_slice(&desc.len.to_le_bytes());
+        mem[base + 12..base + 14].copy_from_slice(&desc.flags.to_le_bytes());
+        mem[base + 14..base + 16].copy_from_slice(&desc.next.to_le_bytes());
+    }
+
+    #[test]
+    fn descriptor_chain_is_followed_in_order() {
+        let mut mem = vec![0; 4096];
+        put_desc(
+            &mut mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0x800,
+                len: 16,
+                flags: DESC_F_NEXT,
+                next: 2,
+            },
+        );
+        put_desc(
+            &mut mem,
+            0,
+            2,
+            Descriptor {
+                addr: 0x900,
+                len: 512,
+                flags: DESC_F_NEXT | DESC_F_WRITE,
+                next: 1,
+            },
+        );
+        put_desc(
+            &mut mem,
+            0,
+            1,
+            Descriptor {
+                addr: 0xa00,
+                len: 1,
+                flags: DESC_F_WRITE,
+                next: 0,
+            },
+        );
+        let chain = collect_chain(&mem, 0, 0, 8).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[1].addr, 0x900);
+        assert!(chain[1].is_writable());
+        assert!(!chain[0].is_writable());
+    }
+
+    #[test]
+    fn malformed_chains_are_rejected() {
+        let mut mem = vec![0; 4096];
+        // Loop back to itself.
+        put_desc(
+            &mut mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0,
+                len: 1,
+                flags: DESC_F_NEXT,
+                next: 0,
+            },
+        );
+        assert_eq!(collect_chain(&mem, 0, 0, 4), Err(BlkError::MalformedQueue));
+        // Next index past the queue size.
+        put_desc(
+            &mut mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0,
+                len: 1,
+                flags: DESC_F_NEXT,
+                next: 9,
+            },
+        );
+        assert_eq!(collect_chain(&mem, 0, 0, 4), Err(BlkError::MalformedQueue));
+        // Head past the queue size, and indirect descriptors.
+        assert_eq!(collect_chain(&mem, 0, 4, 4), Err(BlkError::MalformedQueue));
+        put_desc(
+            &mut mem,
+            0,
+            0,
+            Descriptor {
+                addr: 0,
+                len: 1,
+                flags: DESC_F_INDIRECT,
+                next: 0,
+            },
+        );
+        assert_eq!(collect_chain(&mem, 0, 0, 4), Err(BlkError::MalformedQueue));
+        // Table outside guest memory.
+        assert_eq!(
+            collect_chain(&mem, 0x1_0000, 0, 4),
+            Err(BlkError::GuestMemoryOutOfBounds)
+        );
     }
 }

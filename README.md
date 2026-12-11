@@ -25,10 +25,26 @@ and uses their virtual addresses as offsets into the caller-sized RAM.
 A breakpoint, environment call, illegal instruction, or failed access returns
 a trap to the caller, without advancing the program counter.
 
-There are no devices, privileged modes, C-extension compressed instructions,
+There are no devices, C-extension compressed instructions,
 or JIT yet. The interpreter supports `FENCE.I` alongside RV64IM and traps
 unaligned data accesses by default. The test environment opts into unaligned
 data loads and stores; instruction addresses must still be 4-byte aligned.
+
+## Privilege and synchronous traps
+
+A hart starts in machine mode. Use `Cpu::step_hart` to route synchronous
+exceptions into guest handlers and inspect whether an instruction retired
+or took an exception. The supported machine/supervisor control registers
+cover status, trap vectors, exception PC/cause/value, scratch registers and
+exception delegation. Guests can enter lower privilege modes and return
+with `mret` or `sret`.
+
+`Cpu::step` still reports a raw trap to the caller, which the upstream test
+runner uses for its exit convention. Neither entry point implements
+paging, interrupts, physical memory protection or devices yet. The
+mode/CSR and trap behavior follows the
+[RISC-V privileged architecture](https://docs.riscv.org/reference/isa/priv/priv-index.html)
+for the supported subset.
 
 ## Upstream RV64 tests
 

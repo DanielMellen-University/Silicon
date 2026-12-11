@@ -4,7 +4,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 
 1. **Repo setup and design doc (done).** Cargo project, CI and this plain-English design doc of the interpreter, JIT, devices and kernel. Done when CI is green and the design doc explains the safety net.
 2. **Reference interpreter, RV64I and M.** Decodes and runs base integer, multiply and divide instructions, loads ELF files. Done when hand-written instruction tests match expected register values.
-3. **Official riscv-tests.** Runs the official RISC-V test suite on the interpreter. Done when the RV64 integer and multiply tests in riscv-tests pass.
+3. **Official riscv-tests (done).** Runs the official RISC-V test suite on the interpreter. Done when the RV64 integer and multiply tests in riscv-tests pass.
 4. **CSRs, privilege modes and traps.** M, S and U modes, control registers, traps, `mret` and `sret`. Done when a trap from U-mode enters the handler and returns correctly.
 5. **Sv39 paging.** Three-level page tables, address translation, page faults. Done when a mapped address reads the right memory and an unmapped one faults.
 6. **CLINT and PLIC.** Timer, software interrupts and external interrupt controller. Done when a timer interrupt fires at the set time and a device interrupt is claimed through the PLIC.

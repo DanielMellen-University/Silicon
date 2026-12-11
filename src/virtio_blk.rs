@@ -9,6 +9,17 @@
 //! This module is deliberately self-contained: it does not depend on the
 //! CPU, CSR, trap, or paging code, and it operates on a plain guest-memory
 //! byte slice when processing the queue, so it can be unit tested alone.
+//!
+//! ```
+//! use silicon::virtio_blk::{REQ_IN, REQ_OUT, SECTOR_SIZE, STATUS_OK, VirtioBlk};
+//!
+//! let mut disk = VirtioBlk::new_sectors(4);
+//! let mut data = vec![0x5A; SECTOR_SIZE];
+//! assert_eq!(disk.process_request(REQ_OUT, 2, &mut data), STATUS_OK);
+//! let mut buf = vec![0; SECTOR_SIZE];
+//! assert_eq!(disk.process_request(REQ_IN, 2, &mut buf), STATUS_OK);
+//! assert_eq!(buf, data);
+//! ```
 
 use std::fmt;
 
@@ -169,7 +180,7 @@ impl VirtioBlk {
         sector: u64,
         buf_len: usize,
     ) -> Result<std::ops::Range<usize>, BlkError> {
-        if buf_len == 0 || buf_len % SECTOR_SIZE != 0 {
+        if buf_len == 0 || !buf_len.is_multiple_of(SECTOR_SIZE) {
             return Err(BlkError::BadBufferLength);
         }
         let start = usize::try_from(sector)
@@ -521,7 +532,7 @@ impl Descriptor {
     }
 }
 
-fn guest_slice<'a>(mem: &'a [u8], addr: u64, len: usize) -> Result<&'a [u8], BlkError> {
+fn guest_slice(mem: &[u8], addr: u64, len: usize) -> Result<&[u8], BlkError> {
     let start = usize::try_from(addr).map_err(|_| BlkError::GuestMemoryOutOfBounds)?;
     let end = start
         .checked_add(len)
@@ -529,7 +540,7 @@ fn guest_slice<'a>(mem: &'a [u8], addr: u64, len: usize) -> Result<&'a [u8], Blk
     mem.get(start..end).ok_or(BlkError::GuestMemoryOutOfBounds)
 }
 
-fn guest_slice_mut<'a>(mem: &'a mut [u8], addr: u64, len: usize) -> Result<&'a mut [u8], BlkError> {
+fn guest_slice_mut(mem: &mut [u8], addr: u64, len: usize) -> Result<&mut [u8], BlkError> {
     let start = usize::try_from(addr).map_err(|_| BlkError::GuestMemoryOutOfBounds)?;
     let end = start
         .checked_add(len)

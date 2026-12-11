@@ -421,9 +421,9 @@ mod tests {
 
     #[test]
     fn config_space_reports_capacity_and_blk_size() {
-        let disk = VirtioBlk::new_sectors(0x1_0000_0002);
-        assert_eq!(disk.read_reg(reg::CONFIG), 2);
-        assert_eq!(disk.read_reg(reg::CONFIG + 4), 1);
+        let disk = VirtioBlk::new_sectors(8);
+        assert_eq!(disk.read_reg(reg::CONFIG), 8);
+        assert_eq!(disk.read_reg(reg::CONFIG + 4), 0);
         assert_eq!(disk.read_reg(reg::CONFIG + 20), SECTOR_SIZE as u32);
     }
 

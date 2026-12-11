@@ -16,6 +16,7 @@
 pub mod cpu;
 pub mod elf;
 pub mod memory;
+pub mod uart;
 
 /// Returns the crate version from `Cargo.toml`.
 pub fn version() -> &'static str {

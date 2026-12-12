@@ -4,6 +4,11 @@
 //!
 //! There is no TLB. Every fetch, load and store walks the tables in RAM,
 //! so a changed PTE takes effect on the next access.
+//!
+//! The hart sets the accessed (A) and dirty (D) bits itself, as the
+//! privileged spec allows (the Svadu behavior): any access sets A in the
+//! leaf PTE and a store also sets D. Guests never see a fault for a clear
+//! A or D bit.
 
 use super::Privilege;
 use super::privilege::SATP_SV39;
@@ -46,6 +51,8 @@ const R: u64 = 1 << 1;
 const W: u64 = 1 << 2;
 const X: u64 = 1 << 3;
 const U: u64 = 1 << 4;
+const A: u64 = 1 << 6;
+const D: u64 = 1 << 7;
 /// PTE bits 63:54 (N, PBMT and reserved). Without Svnapot and Svpbmt
 /// they must be zero.
 const PTE_RESERVED: u64 = !0 << 54;
@@ -64,20 +71,29 @@ pub(super) struct Translation {
 /// A leaf PTE that maps an address, and where it sits in RAM.
 struct Leaf {
     physical: u64,
+    pte_address: u64,
+    pte: u64,
 }
 
 impl Translation {
     /// Physical address for `address`, or the fault the access raises.
+    /// Sets A, and D for a store, in the leaf PTE when they are clear.
     pub(super) fn translate(
         self,
         memory: &mut Memory,
         address: u64,
         access: Access,
     ) -> Result<u64, Fault> {
-        Ok(match self.walk(memory, address, access)? {
-            Some(leaf) => leaf.physical,
-            None => address,
-        })
+        let Some(leaf) = self.walk(memory, address, access)? else {
+            return Ok(address);
+        };
+        let used = if access == Access::Store { A | D } else { A };
+        if leaf.pte & used != used {
+            memory
+                .write(leaf.pte_address, &(leaf.pte | used).to_le_bytes())
+                .map_err(|_| Fault::Access)?;
+        }
+        Ok(leaf.physical)
     }
 
     /// Like [`Self::translate`] but never changes RAM, for looking at the
@@ -119,6 +135,8 @@ impl Translation {
             }
             return Ok(Some(Leaf {
                 physical: base | (address & offset),
+                pte_address,
+                pte,
             }));
         }
         // The level 0 entry pointed to yet another table.
@@ -203,6 +221,30 @@ mod tests {
             assert_eq!(supervisor().translate(&mut memory, VA, access), Ok(0x8045));
         }
         assert_eq!(supervisor().peek(&memory, VA, Access::Load), Some(0x8045));
+    }
+
+    #[test]
+    fn loads_set_accessed_and_stores_also_set_dirty() {
+        let leaf = 0x3000 + 3 * 8;
+        let flags = |memory: &Memory| memory.read(leaf, 1).unwrap()[0] as u64 & (A | D);
+        let mut memory = three_levels(V | R | W);
+        supervisor().peek(&memory, VA, Access::Store).unwrap();
+        assert_eq!(flags(&memory), 0);
+        supervisor()
+            .translate(&mut memory, VA, Access::Load)
+            .unwrap();
+        assert_eq!(flags(&memory), A);
+        supervisor()
+            .translate(&mut memory, VA, Access::Store)
+            .unwrap();
+        assert_eq!(flags(&memory), A | D);
+        // A refused access leaves the entry alone.
+        let mut memory = three_levels(V | R);
+        assert_eq!(
+            supervisor().translate(&mut memory, VA, Access::Store),
+            Err(Fault::Page)
+        );
+        assert_eq!(flags(&memory), 0);
     }
 
     #[test]

@@ -163,7 +163,7 @@ impl Cpu {
     }
 
     fn device_read(&mut self, address: u64, size: usize) -> Option<Result<u64, Trap>> {
-        let miss = || Err(Trap::Memory(MemoryError { address, size }));
+        let miss = || Trap::Memory(MemoryError { address, size });
         if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&address) {
             Some(self.clint.read(address - CLINT_BASE, size).ok_or_else(miss))
         } else if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&address) {

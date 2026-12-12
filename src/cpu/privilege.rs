@@ -17,11 +17,15 @@ const MPIE: u64 = 1 << 7;
 const SPP: u64 = 1 << 8;
 const MPP: u64 = 3 << 11;
 const MPRV: u64 = 1 << 17;
+const TVM: u64 = 1 << 20;
 const TSR: u64 = 1 << 22;
 const S_FIELDS: u64 = SIE | SPIE | SPP;
-const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TSR;
+const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TVM | TSR;
 const UXL64: u64 = 2 << 32;
 const SXL64: u64 = 2 << 34;
+/// `satp.MODE` values this hart accepts: Bare and Sv39.
+const SATP_BARE: u64 = 0;
+pub(super) const SATP_SV39: u64 = 8;
 const DELEGATED_EXCEPTIONS: u64 = 0x03ff; // Synchronous exception causes below machine ECALL.
 /// Interrupt cause bits shared by `mie` and `mip`.
 pub(super) const SSIP: u64 = 1 << 1;
@@ -50,6 +54,7 @@ pub(super) struct Csrs {
     sepc: u64,
     scause: u64,
     stval: u64,
+    satp: u64,
 }
 
 fn vec_base_mode(value: u64) -> u64 {
@@ -178,6 +183,7 @@ impl Csrs {
             0x141 => self.sepc,
             0x142 => self.scause,
             0x143 => self.stval,
+            0x180 => self.satp,
             0x300 => self.status | UXL64 | SXL64,
             0x304 => self.mie,
             0x344 => self.mip,
@@ -199,6 +205,13 @@ impl Csrs {
             0x141 => self.sepc = value & !3,
             0x142 => self.scause = value,
             0x143 => self.stval = value,
+            // An unsupported MODE makes the whole write a no-op. ASID is
+            // the full 16 bits and PPN the full 44 bits.
+            0x180 => {
+                if matches!(value >> 60, SATP_BARE | SATP_SV39) {
+                    self.satp = value;
+                }
+            }
             0x300 => {
                 self.status = value & M_FIELDS;
                 if self.status & MPP == 2 << 11 {
@@ -224,6 +237,9 @@ impl Csrs {
         let number = word >> 20;
         let minimum = (number >> 8) & 3;
         if (mode as u32) < minimum {
+            return None;
+        }
+        if number == 0x180 && mode == Privilege::Supervisor && self.status & TVM != 0 {
             return None;
         }
         let funct = (word >> 12) & 7;
@@ -289,6 +305,33 @@ mod tests {
         assert_eq!(csrs.read(0x300), Some(UXL64 | SXL64 | MIE | SIE));
         csrs.write(0x141, 0xff).unwrap();
         assert_eq!(csrs.read(0x141), Some(0xfc));
+    }
+
+    #[test]
+    fn satp_keeps_only_supported_modes_and_obeys_tvm() {
+        let mut csrs = Csrs::default();
+        let sv39 = (SATP_SV39 << 60) | (0xabcd << 44) | 0x8_0001;
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, word(0x180, 1, 1, 2), sv39),
+            Some(0)
+        );
+        assert_eq!(csrs.read(0x180), Some(sv39));
+        csrs.write(0x180, 9 << 60).unwrap(); // Sv48 is not supported.
+        assert_eq!(csrs.read(0x180), Some(sv39));
+        assert_eq!(
+            csrs.instruction(Privilege::User, word(0x180, 2, 0, 2), 0),
+            None
+        );
+        csrs.write(0x300, TVM).unwrap();
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, word(0x180, 2, 0, 2), 0),
+            None
+        );
+        assert_eq!(
+            csrs.instruction(Privilege::Machine, word(0x180, 1, 1, 2), 0),
+            Some(sv39)
+        );
+        assert_eq!(csrs.read(0x180), Some(0));
     }
 
     #[test]

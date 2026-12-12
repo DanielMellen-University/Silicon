@@ -6,7 +6,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 2. **Reference interpreter, RV64I and M (done).** Decodes and runs base integer, multiply and divide instructions, loads ELF files. Done when hand-written instruction tests match expected register values.
 3. **Official riscv-tests (done).** Runs the official RISC-V test suite on the interpreter. Done when the RV64 integer and multiply tests in riscv-tests pass.
 4. **CSRs, privilege modes and traps (done).** M, S and U modes, control registers, traps, `mret` and `sret`. Done when a trap from U-mode enters the handler and returns correctly.
-5. **Sv39 paging.** Three-level page tables, address translation, page faults. Done when a mapped address reads the right memory and an unmapped one faults.
+5. **Sv39 paging (done).** Three-level page tables, address translation, page faults. Done when a mapped address reads the right memory and an unmapped one faults.
 6. **CLINT and PLIC (done).** Timer, software interrupts and external interrupt controller. Done when a timer interrupt fires at the set time and a device interrupt is claimed through the PLIC.
 7. **UART (done).** Serial console for output and keyboard input. Done when guest output shows in the terminal and typed input reaches the guest.
 8. **Virtio block disk (done).** Disk device the guest reads and writes in sectors. Done when a guest test reads and writes sectors and checks the contents.

@@ -1,5 +1,7 @@
 //! RV64 hart privilege state.
 
+use super::mmu::{Access, Translation};
+
 /// Current architectural privilege of a hart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -17,12 +19,20 @@ const MPIE: u64 = 1 << 7;
 const SPP: u64 = 1 << 8;
 const MPP: u64 = 3 << 11;
 const MPRV: u64 = 1 << 17;
+const SUM: u64 = 1 << 18;
+const MXR: u64 = 1 << 19;
+const TVM: u64 = 1 << 20;
 const TSR: u64 = 1 << 22;
-const S_FIELDS: u64 = SIE | SPIE | SPP;
-const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TSR;
+const S_FIELDS: u64 = SIE | SPIE | SPP | SUM | MXR;
+const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TVM | TSR;
 const UXL64: u64 = 2 << 32;
 const SXL64: u64 = 2 << 34;
-const DELEGATED_EXCEPTIONS: u64 = 0x03ff; // Synchronous exception causes below machine ECALL.
+/// `satp.MODE` values this hart accepts: Bare and Sv39.
+const SATP_BARE: u64 = 0;
+pub(super) const SATP_SV39: u64 = 8;
+/// Synchronous causes below machine ECALL, plus instruction, load and
+/// store page faults (12, 13 and 15).
+const DELEGATED_EXCEPTIONS: u64 = 0x03ff | (1 << 12) | (1 << 13) | (1 << 15);
 /// Interrupt cause bits shared by `mie` and `mip`.
 pub(super) const SSIP: u64 = 1 << 1;
 pub(super) const MSIP: u64 = 1 << 3;
@@ -50,6 +60,15 @@ pub(super) struct Csrs {
     sepc: u64,
     scause: u64,
     stval: u64,
+    satp: u64,
+}
+
+fn previous_machine_mode(status: u64) -> Privilege {
+    match (status & MPP) >> 11 {
+        1 => Privilege::Supervisor,
+        3 => Privilege::Machine,
+        _ => Privilege::User,
+    }
 }
 
 fn vec_base_mode(value: u64) -> u64 {
@@ -57,15 +76,38 @@ fn vec_base_mode(value: u64) -> u64 {
 }
 
 impl Csrs {
+    /// How an access by a hart running in `mode` translates. Machine-mode
+    /// loads and stores with `MPRV` set translate as if in `MPP`.
+    pub(super) fn translation(&self, mode: Privilege, access: Access) -> Translation {
+        let mode =
+            if mode == Privilege::Machine && access != Access::Fetch && self.status & MPRV != 0 {
+                previous_machine_mode(self.status)
+            } else {
+                mode
+            };
+        Translation {
+            satp: self.satp,
+            mode,
+            sum: self.status & SUM != 0,
+            mxr: self.status & MXR != 0,
+        }
+    }
+
+    /// `sfence.vma` is illegal in U-mode, and in S-mode while
+    /// `mstatus.TVM` is set.
+    pub(super) fn sfence_allowed(&self, mode: Privilege) -> bool {
+        match mode {
+            Privilege::Machine => true,
+            Privilege::Supervisor => self.status & TVM == 0,
+            Privilege::User => false,
+        }
+    }
+
     pub(super) fn mret(&mut self, mode: Privilege) -> Option<(Privilege, u64)> {
         if mode != Privilege::Machine {
             return None;
         }
-        let to = match (self.status & MPP) >> 11 {
-            1 => Privilege::Supervisor,
-            3 => Privilege::Machine,
-            _ => Privilege::User,
-        };
+        let to = previous_machine_mode(self.status);
         let previous = self.status & MPIE != 0;
         self.status = (self.status & !(MIE | MPP)) | MPIE;
         if previous {
@@ -178,6 +220,7 @@ impl Csrs {
             0x141 => self.sepc,
             0x142 => self.scause,
             0x143 => self.stval,
+            0x180 => self.satp,
             0x300 => self.status | UXL64 | SXL64,
             0x304 => self.mie,
             0x344 => self.mip,
@@ -199,6 +242,13 @@ impl Csrs {
             0x141 => self.sepc = value & !3,
             0x142 => self.scause = value,
             0x143 => self.stval = value,
+            // An unsupported MODE makes the whole write a no-op. ASID is
+            // the full 16 bits and PPN the full 44 bits.
+            0x180 => {
+                if matches!(value >> 60, SATP_BARE | SATP_SV39) {
+                    self.satp = value;
+                }
+            }
             0x300 => {
                 self.status = value & M_FIELDS;
                 if self.status & MPP == 2 << 11 {
@@ -224,6 +274,9 @@ impl Csrs {
         let number = word >> 20;
         let minimum = (number >> 8) & 3;
         if (mode as u32) < minimum {
+            return None;
+        }
+        if number == 0x180 && mode == Privilege::Supervisor && self.status & TVM != 0 {
             return None;
         }
         let funct = (word >> 12) & 7;
@@ -289,6 +342,76 @@ mod tests {
         assert_eq!(csrs.read(0x300), Some(UXL64 | SXL64 | MIE | SIE));
         csrs.write(0x141, 0xff).unwrap();
         assert_eq!(csrs.read(0x141), Some(0xfc));
+    }
+
+    #[test]
+    fn sum_and_mxr_show_in_both_status_views_but_tvm_is_machine_only() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x100, SUM | MXR | TVM).unwrap();
+        assert_eq!(csrs.read(0x100), Some(SUM | MXR | UXL64));
+        csrs.write(0x300, TVM | MXR).unwrap();
+        assert_eq!(csrs.read(0x300), Some(TVM | MXR | UXL64 | SXL64));
+        assert_eq!(csrs.read(0x100), Some(MXR | UXL64));
+    }
+
+    #[test]
+    fn medeleg_accepts_page_faults_but_not_machine_calls() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x302, u64::MAX).unwrap();
+        assert_eq!(csrs.read(0x302), Some(0xb3ff));
+        csrs.write(0x105, 0x200).unwrap();
+        assert_eq!(
+            csrs.take_exception(Privilege::User, 13, 0x40, 0x1234),
+            (Privilege::Supervisor, 0x200)
+        );
+        assert_eq!((csrs.scause, csrs.stval, csrs.sepc), (13, 0x1234, 0x40));
+    }
+
+    #[test]
+    fn mprv_translates_machine_data_accesses_as_mpp() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x300, MPRV | (1 << 11) | SUM).unwrap();
+        let data = csrs.translation(Privilege::Machine, Access::Store);
+        assert_eq!(
+            (data.mode, data.sum, data.mxr),
+            (Privilege::Supervisor, true, false)
+        );
+        let fetch = csrs.translation(Privilege::Machine, Access::Fetch);
+        assert_eq!(fetch.mode, Privilege::Machine);
+        let user = csrs.translation(Privilege::User, Access::Load);
+        assert_eq!(user.mode, Privilege::User);
+        csrs.write(0x300, MPRV | MPP).unwrap();
+        assert_eq!(
+            csrs.translation(Privilege::Machine, Access::Load).mode,
+            Privilege::Machine
+        );
+    }
+
+    #[test]
+    fn satp_keeps_only_supported_modes_and_obeys_tvm() {
+        let mut csrs = Csrs::default();
+        let sv39 = (SATP_SV39 << 60) | (0xabcd << 44) | 0x8_0001;
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, word(0x180, 1, 1, 2), sv39),
+            Some(0)
+        );
+        assert_eq!(csrs.read(0x180), Some(sv39));
+        csrs.write(0x180, 9 << 60).unwrap(); // Sv48 is not supported.
+        assert_eq!(csrs.read(0x180), Some(sv39));
+        assert_eq!(
+            csrs.instruction(Privilege::User, word(0x180, 2, 0, 2), 0),
+            None
+        );
+        csrs.write(0x300, TVM).unwrap();
+        assert_eq!(
+            csrs.instruction(Privilege::Supervisor, word(0x180, 2, 0, 2), 0),
+            None
+        );
+        assert_eq!(
+            csrs.instruction(Privilege::Machine, word(0x180, 1, 1, 2), 0),
+            Some(sv39)
+        );
+        assert_eq!(csrs.read(0x180), Some(0));
     }
 
     #[test]

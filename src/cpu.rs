@@ -1,6 +1,9 @@
 mod alu;
+mod mmu;
 mod privilege;
 
+pub use mmu::Access;
+use mmu::{Fault, PAGE_SIZE};
 use privilege::Csrs;
 pub use privilege::Privilege;
 
@@ -16,10 +19,18 @@ use crate::{
 pub enum Trap {
     Memory(MemoryError),
     MisalignedInstruction(u64),
-    MisalignedData { address: u64, size: usize },
+    MisalignedData {
+        address: u64,
+        size: usize,
+    },
     IllegalInstruction(u32),
     EnvironmentCall,
     Breakpoint,
+    /// Sv39 refused the access at this virtual address.
+    PageFault {
+        access: Access,
+        address: u64,
+    },
 }
 
 impl From<MemoryError> for Trap {
@@ -192,10 +203,87 @@ impl Cpu {
         }
     }
 
+    /// Physical address of a guest virtual address for one access.
+    fn translate(&mut self, address: u64, size: usize, access: Access) -> Result<u64, Trap> {
+        self.csrs
+            .translation(self.mode, access)
+            .translate(&mut self.memory, address, access)
+            .map_err(|fault| match fault {
+                Fault::Page => Trap::PageFault { access, address },
+                Fault::Access => Trap::Memory(MemoryError { address, size }),
+            })
+    }
+
+    /// Translate both pages of a misaligned access that crosses a page
+    /// boundary. Returns the physical address of the second part and its
+    /// offset into the access, or `None` when the access fits one page.
+    fn second_page(
+        &mut self,
+        address: u64,
+        size: usize,
+        access: Access,
+    ) -> Result<Option<(u64, usize)>, Trap> {
+        let head = PAGE_SIZE - (address & (PAGE_SIZE - 1));
+        if head >= size as u64 {
+            return Ok(None);
+        }
+        let physical = self.translate(address.wrapping_add(head), size, access)?;
+        Ok(Some((physical, head as usize)))
+    }
+
+    fn load(&mut self, address: u64, size: usize) -> Result<u64, Trap> {
+        let physical = self.translate(address, size, Access::Load)?;
+        let second = self.second_page(address, size, Access::Load)?;
+        let miss = Trap::Memory(MemoryError { address, size });
+        let mut bytes = [0; 8];
+        match second {
+            None => {
+                if let Some(result) = self.device_read(physical, size) {
+                    return result.map_err(|_| miss);
+                }
+                bytes[..size].copy_from_slice(self.memory.read(physical, size).map_err(|_| miss)?);
+            }
+            Some((tail, head)) => {
+                bytes[..head].copy_from_slice(self.memory.read(physical, head).map_err(|_| miss)?);
+                bytes[head..size]
+                    .copy_from_slice(self.memory.read(tail, size - head).map_err(|_| miss)?);
+            }
+        }
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn store(&mut self, address: u64, size: usize, value: u64) -> Result<(), Trap> {
+        let physical = self.translate(address, size, Access::Store)?;
+        let second = self.second_page(address, size, Access::Store)?;
+        let miss = Trap::Memory(MemoryError { address, size });
+        let bytes = &value.to_le_bytes()[..size];
+        match second {
+            None => match self.device_write(physical, size, value) {
+                Some(result) => result.map_err(|_| miss),
+                None => self.memory.write(physical, bytes).map_err(|_| miss),
+            },
+            Some((tail, head)) => {
+                // Check both parts first so a failed store writes nothing.
+                self.memory
+                    .read(physical, head)
+                    .and(self.memory.read(tail, size - head))
+                    .map_err(|_| miss)?;
+                self.memory.write(physical, &bytes[..head]).unwrap();
+                self.memory.write(tail, &bytes[head..]).unwrap();
+                Ok(())
+            }
+        }
+    }
+
     fn exception_details(&self, trap: Trap) -> (u64, u64) {
         let opcode = || {
+            let physical = self.csrs.translation(self.mode, Access::Fetch).peek(
+                &self.memory,
+                self.pc,
+                Access::Fetch,
+            )?;
             self.memory
-                .read(self.pc, 4)
+                .read(physical, 4)
                 .ok()
                 .map(|bytes| bytes[0] & 0x7f)
         };
@@ -215,6 +303,7 @@ impl Cpu {
                 (if opcode() == Some(0x23) { 6 } else { 4 }, address)
             }
             Trap::EnvironmentCall => (8 + self.mode as u64, 0),
+            Trap::PageFault { access, address } => (access.page_fault_cause(), address),
         }
     }
 
@@ -222,7 +311,12 @@ impl Cpu {
     pub fn step(&mut self) -> Result<(), Trap> {
         let pc = self.pc;
         check_pc(pc)?;
-        let instruction = u32::from_le_bytes(self.memory.read(pc, 4)?.try_into().unwrap());
+        let fetch = self.translate(pc, 4, Access::Fetch)?;
+        let instruction = self.memory.read(fetch, 4).map_err(|_| MemoryError {
+            address: pc,
+            size: 4,
+        })?;
+        let instruction = u32::from_le_bytes(instruction.try_into().unwrap());
         let rd = ((instruction >> 7) & 31) as usize;
         let f3 = (instruction >> 12) & 7;
         let x = self.reg(((instruction >> 15) & 31) as usize);
@@ -250,14 +344,7 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                let raw = match self.device_read(address, size) {
-                    Some(result) => result?,
-                    None => {
-                        let mut bytes = [0; 8];
-                        bytes[..size].copy_from_slice(self.memory.read(address, size)?);
-                        u64::from_le_bytes(bytes)
-                    }
-                };
+                let raw = self.load(address, size)?;
                 let shift = (8 - size) * 8;
                 Some(if f3 < 4 {
                     (((raw << shift) as i64) >> shift) as u64
@@ -272,10 +359,7 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                match self.device_write(address, size, y) {
-                    Some(result) => result?,
-                    None => self.memory.write(address, &y.to_le_bytes()[..size])?,
-                }
+                self.store(address, size, y)?;
                 None
             }
             0x37 => Some(sx(instruction & 0xffff_f000, 32)),
@@ -333,6 +417,14 @@ impl Cpu {
                     .ok_or(Trap::IllegalInstruction(instruction))?;
                 self.mode = mode;
                 next = pc;
+                None
+            }
+            // SFENCE.VMA with any rs1 and rs2. There is no TLB to flush,
+            // since every access walks the page tables.
+            0x73 if instruction & 0xfe00_7fff == 0x1200_0073 => {
+                if !self.csrs.sfence_allowed(self.mode) {
+                    return Err(Trap::IllegalInstruction(instruction));
+                }
                 None
             }
             0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
@@ -615,6 +707,93 @@ mod tests {
         assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
         assert_eq!(cpu.pc(), 0);
         assert_eq!(cpu.memory.read(13, 3).unwrap(), &[0; 3]);
+    }
+
+    /// Supervisor hart with Sv39 on: code at virtual 0 is physical 0 and
+    /// virtual pages 0x5000 and 0x6000 are physical 0x8000 and 0xa000.
+    fn split_pages() -> Cpu {
+        let mut cpu = Cpu::new(0x10000, 0).with_misaligned_data();
+        let pte = |physical: u64, flags: u64| ((physical >> 12) << 10) | flags;
+        for (address, entry) in [
+            (0x1000, pte(0x2000, 1)),
+            (0x2000, pte(0x3000, 1)),
+            (0x3000, pte(0, 0xcb)),              // V R X A D
+            (0x3000 + 5 * 8, pte(0x8000, 0xc7)), // V R W A D
+            (0x3000 + 6 * 8, pte(0xa000, 0xc7)),
+        ] {
+            cpu.memory.write(address, &u64::to_le_bytes(entry)).unwrap();
+        }
+        cpu.set_reg(5, (8 << 60) | 1);
+        emit(&mut cpu, 0, csr_word(0x180, 1, 5, 0));
+        cpu.step().unwrap();
+        cpu.mode = Privilege::Supervisor;
+        cpu.pc = 0;
+        cpu
+    }
+
+    #[test]
+    fn misaligned_accesses_split_across_pages() {
+        let mut cpu = split_pages();
+        cpu.set_reg(1, 0x5ffc);
+        cpu.set_reg(2, 0x1122_3344_5566_7788);
+        emit(&mut cpu, 0, 0x0020_b023); // sd x2, 0(x1)
+        emit(&mut cpu, 4, 0x0000_b183); // ld x3, 0(x1)
+        cpu.step().unwrap();
+        assert_eq!(
+            cpu.memory.read(0x8ffc, 4).unwrap(),
+            &[0x88, 0x77, 0x66, 0x55]
+        );
+        assert_eq!(
+            cpu.memory.read(0xa000, 4).unwrap(),
+            &[0x44, 0x33, 0x22, 0x11]
+        );
+        cpu.step().unwrap();
+        assert_eq!(cpu.reg(3), 0x1122_3344_5566_7788);
+
+        let mut cpu = split_pages();
+        cpu.memory.write(0x3000 + 6 * 8, &[0; 8]).unwrap();
+        cpu.set_reg(1, 0x5ffc);
+        cpu.set_reg(2, u64::MAX);
+        emit(&mut cpu, 0, 0x0020_b023);
+        assert_eq!(
+            cpu.step(),
+            Err(Trap::PageFault {
+                access: Access::Store,
+                address: 0x6000
+            })
+        );
+        assert_eq!(cpu.memory.read(0x8ffc, 4).unwrap(), &[0; 4]);
+    }
+
+    #[test]
+    fn sfence_vma_needs_supervisor_without_tvm() {
+        let sfence = 0x1220_8073; // sfence.vma x1, x2
+        let mut cpu = Cpu::new(64, 0);
+        emit(&mut cpu, 0, sfence);
+        for (mode, allowed) in [
+            (Privilege::Machine, true),
+            (Privilege::Supervisor, true),
+            (Privilege::User, false),
+        ] {
+            cpu.mode = mode;
+            cpu.pc = 0;
+            let expected = if allowed {
+                Ok(())
+            } else {
+                Err(Trap::IllegalInstruction(sfence))
+            };
+            assert_eq!(cpu.step(), expected, "{mode:?}");
+        }
+        cpu.mode = Privilege::Machine;
+        cpu.pc = 4;
+        cpu.set_reg(1, 1 << 20); // mstatus.TVM
+        emit(&mut cpu, 4, csr_word(0x300, 1, 1, 0));
+        emit(&mut cpu, 8, sfence);
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        cpu.mode = Privilege::Supervisor;
+        cpu.pc = 8;
+        assert_eq!(cpu.step(), Err(Trap::IllegalInstruction(sfence)));
     }
 
     #[test]

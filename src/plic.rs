@@ -214,9 +214,11 @@ mod tests {
         // Completing 5 while its line is still high re-pends it.
         assert!(plic.write(CONTEXT_REGS + 4, 4, 5));
         assert!(plic.external_pending(0));
-        plic.lower(5);
         assert_eq!(plic.claim(0), 5);
+        plic.lower(5);
         plic.complete(5);
+        plic.lower(3);
+        plic.complete(3);
         assert!(!plic.external_pending(0));
     }
 

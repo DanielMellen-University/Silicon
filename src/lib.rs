@@ -1,7 +1,9 @@
 //! Silicon is a RISC-V RV64 emulator written in Rust.
 //!
-//! The reference CPU runs unprivileged RV64I and M instructions against
-//! checked flat RAM, with CLINT and PLIC interrupt devices. Use [`cpu::Cpu::from_elf`] for static ELF executables.
+//! The reference CPU runs RV64I and M instructions in machine, supervisor
+//! and user mode against checked flat RAM, with Sv39 paging and CLINT and
+//! PLIC interrupt devices. Use [`cpu::Cpu::from_elf`] for static ELF
+//! executables.
 //!
 //! ```
 //! use silicon::cpu::Cpu;

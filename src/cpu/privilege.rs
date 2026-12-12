@@ -1,5 +1,7 @@
 //! RV64 hart privilege state.
 
+use super::mmu::{Access, Translation};
+
 /// Current architectural privilege of a hart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -66,6 +68,16 @@ fn vec_base_mode(value: u64) -> u64 {
 }
 
 impl Csrs {
+    /// How an access by a hart running in `mode` translates.
+    pub(super) fn translation(&self, mode: Privilege, _access: Access) -> Translation {
+        Translation {
+            satp: self.satp,
+            mode,
+            sum: self.status & SUM != 0,
+            mxr: self.status & MXR != 0,
+        }
+    }
+
     pub(super) fn mret(&mut self, mode: Privilege) -> Option<(Privilege, u64)> {
         if mode != Privilege::Machine {
             return None;

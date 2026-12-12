@@ -1,6 +1,9 @@
 mod alu;
+mod mmu;
 mod privilege;
 
+pub use mmu::Access;
+use mmu::Fault;
 use privilege::Csrs;
 pub use privilege::Privilege;
 
@@ -16,10 +19,18 @@ use crate::{
 pub enum Trap {
     Memory(MemoryError),
     MisalignedInstruction(u64),
-    MisalignedData { address: u64, size: usize },
+    MisalignedData {
+        address: u64,
+        size: usize,
+    },
     IllegalInstruction(u32),
     EnvironmentCall,
     Breakpoint,
+    /// Sv39 refused the access at this virtual address.
+    PageFault {
+        access: Access,
+        address: u64,
+    },
 }
 
 impl From<MemoryError> for Trap {
@@ -192,10 +203,26 @@ impl Cpu {
         }
     }
 
+    /// Physical address of a guest virtual address for one access.
+    fn translate(&mut self, address: u64, size: usize, access: Access) -> Result<u64, Trap> {
+        self.csrs
+            .translation(self.mode, access)
+            .translate(&mut self.memory, address, access)
+            .map_err(|fault| match fault {
+                Fault::Page => Trap::PageFault { access, address },
+                Fault::Access => Trap::Memory(MemoryError { address, size }),
+            })
+    }
+
     fn exception_details(&self, trap: Trap) -> (u64, u64) {
         let opcode = || {
+            let physical = self.csrs.translation(self.mode, Access::Fetch).peek(
+                &self.memory,
+                self.pc,
+                Access::Fetch,
+            )?;
             self.memory
-                .read(self.pc, 4)
+                .read(physical, 4)
                 .ok()
                 .map(|bytes| bytes[0] & 0x7f)
         };
@@ -215,6 +242,7 @@ impl Cpu {
                 (if opcode() == Some(0x23) { 6 } else { 4 }, address)
             }
             Trap::EnvironmentCall => (8 + self.mode as u64, 0),
+            Trap::PageFault { access, address } => (access.page_fault_cause(), address),
         }
     }
 
@@ -222,7 +250,12 @@ impl Cpu {
     pub fn step(&mut self) -> Result<(), Trap> {
         let pc = self.pc;
         check_pc(pc)?;
-        let instruction = u32::from_le_bytes(self.memory.read(pc, 4)?.try_into().unwrap());
+        let fetch = self.translate(pc, 4, Access::Fetch)?;
+        let instruction = self.memory.read(fetch, 4).map_err(|_| MemoryError {
+            address: pc,
+            size: 4,
+        })?;
+        let instruction = u32::from_le_bytes(instruction.try_into().unwrap());
         let rd = ((instruction >> 7) & 31) as usize;
         let f3 = (instruction >> 12) & 7;
         let x = self.reg(((instruction >> 15) & 31) as usize);

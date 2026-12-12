@@ -93,6 +93,16 @@ impl Csrs {
         }
     }
 
+    /// `sfence.vma` is illegal in U-mode, and in S-mode while
+    /// `mstatus.TVM` is set.
+    pub(super) fn sfence_allowed(&self, mode: Privilege) -> bool {
+        match mode {
+            Privilege::Machine => true,
+            Privilege::Supervisor => self.status & TVM == 0,
+            Privilege::User => false,
+        }
+    }
+
     pub(super) fn mret(&mut self, mode: Privilege) -> Option<(Privilege, u64)> {
         if mode != Privilege::Machine {
             return None;

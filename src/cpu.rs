@@ -419,6 +419,14 @@ impl Cpu {
                 next = pc;
                 None
             }
+            // SFENCE.VMA with any rs1 and rs2. There is no TLB to flush,
+            // since every access walks the page tables.
+            0x73 if instruction & 0xfe00_7fff == 0x1200_0073 => {
+                if !self.csrs.sfence_allowed(self.mode) {
+                    return Err(Trap::IllegalInstruction(instruction));
+                }
+                None
+            }
             0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
                 self.csrs
                     .instruction(self.mode, instruction, x)
@@ -755,6 +763,37 @@ mod tests {
             })
         );
         assert_eq!(cpu.memory.read(0x8ffc, 4).unwrap(), &[0; 4]);
+    }
+
+    #[test]
+    fn sfence_vma_needs_supervisor_without_tvm() {
+        let sfence = 0x1220_8073; // sfence.vma x1, x2
+        let mut cpu = Cpu::new(64, 0);
+        emit(&mut cpu, 0, sfence);
+        for (mode, allowed) in [
+            (Privilege::Machine, true),
+            (Privilege::Supervisor, true),
+            (Privilege::User, false),
+        ] {
+            cpu.mode = mode;
+            cpu.pc = 0;
+            let expected = if allowed {
+                Ok(())
+            } else {
+                Err(Trap::IllegalInstruction(sfence))
+            };
+            assert_eq!(cpu.step(), expected, "{mode:?}");
+        }
+        cpu.mode = Privilege::Machine;
+        cpu.pc = 4;
+        cpu.set_reg(1, 1 << 20); // mstatus.TVM
+        emit(&mut cpu, 4, csr_word(0x300, 1, 1, 0));
+        emit(&mut cpu, 8, sfence);
+        cpu.step().unwrap();
+        cpu.step().unwrap();
+        cpu.mode = Privilege::Supervisor;
+        cpu.pc = 8;
+        assert_eq!(cpu.step(), Err(Trap::IllegalInstruction(sfence)));
     }
 
     #[test]

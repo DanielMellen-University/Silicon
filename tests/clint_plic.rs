@@ -163,3 +163,33 @@ fn external_beats_timer_and_vectored_mtvec_offsets_by_cause() {
     );
     assert_eq!(cpu.pc(), 256 + 4 * 11);
 }
+
+#[test]
+fn mip_reflects_device_lines_and_mie_is_writable() {
+    let mut cpu = armed_hart(0); // nothing enabled: no interrupt taken
+    assert!(cpu.clint.write(0x4000, 8, 0));
+    cpu.set_reg(2, 0);
+    let pc = cpu.pc();
+    emit(&mut cpu, pc, csr(0x344, 2, 0, 6)); // csrr x6, mip
+    emit(&mut cpu, pc + 4, csr(0x304, 2, 0, 7)); // csrr x7, mie
+    assert_eq!(cpu.step_hart(), HartStep::Retired);
+    assert_eq!(cpu.step_hart(), HartStep::Retired);
+    assert_eq!(cpu.reg(6) & (1 << 7), 1 << 7); // MTIP visible in mip
+    assert_eq!(cpu.reg(7), 0);
+}
+
+#[test]
+fn supervisor_context_enable_drives_seip_not_meip() {
+    let mut cpu = armed_hart((1 << 11) | (1 << 9)); // MEIE | SEIE
+    assert!(cpu.plic.write(4 * 4, 4, 2));
+    assert!(cpu.plic.write(0x2000 + 0x80, 4, 1 << 4)); // context 1 only
+    cpu.plic.raise(4);
+    assert_eq!(
+        cpu.step_hart(),
+        HartStep::TookInterrupt {
+            from: Privilege::Machine,
+            to: Privilege::Machine,
+            cause: 9
+        }
+    );
+}

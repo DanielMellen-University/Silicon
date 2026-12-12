@@ -17,6 +17,7 @@ pub mod clint;
 pub mod cpu;
 pub mod elf;
 pub mod memory;
+pub mod plic;
 pub mod uart;
 pub mod virtio_blk;
 

@@ -23,10 +23,22 @@ const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TSR;
 const UXL64: u64 = 2 << 32;
 const SXL64: u64 = 2 << 34;
 const DELEGATED_EXCEPTIONS: u64 = 0x03ff; // Synchronous exception causes below machine ECALL.
+/// Interrupt cause bits shared by `mie` and `mip`.
+pub(super) const SSIP: u64 = 1 << 1;
+pub(super) const MSIP: u64 = 1 << 3;
+pub(super) const STIP: u64 = 1 << 5;
+pub(super) const MTIP: u64 = 1 << 7;
+pub(super) const SEIP: u64 = 1 << 9;
+pub(super) const MEIP: u64 = 1 << 11;
+const INTERRUPT_BITS: u64 = SSIP | MSIP | STIP | MTIP | SEIP | MEIP;
+/// Standard interrupt priority order, highest first.
+const INTERRUPT_ORDER: [u64; 6] = [MEIP, MSIP, MTIP, SEIP, SSIP, STIP];
 
 #[derive(Default)]
 pub(super) struct Csrs {
     status: u64,
+    mie: u64,
+    mip: u64,
     medeleg: u64,
     mtvec: u64,
     mscratch: u64,
@@ -89,29 +101,73 @@ impl Csrs {
         epc: u64,
         value: u64,
     ) -> (Privilege, u64) {
-        let target = if from != Privilege::Machine && (self.medeleg >> cause) & 1 != 0 {
-            self.sepc = epc & !3;
-            self.scause = cause;
-            self.stval = value;
-            let interrupt_stack = if self.status & SIE != 0 { SPIE } else { 0 };
-            let previous_mode = if from == Privilege::Supervisor {
-                SPP
+        self.enter(from, cause, epc, value, true)
+    }
+
+    fn enter(
+        &mut self,
+        from: Privilege,
+        cause: u64,
+        epc: u64,
+        value: u64,
+        allow_delegate: bool,
+    ) -> (Privilege, u64) {
+        let target =
+            if allow_delegate && from != Privilege::Machine && (self.medeleg >> cause) & 1 != 0 {
+                self.sepc = epc & !3;
+                self.scause = cause;
+                self.stval = value;
+                let interrupt_stack = if self.status & SIE != 0 { SPIE } else { 0 };
+                let previous_mode = if from == Privilege::Supervisor {
+                    SPP
+                } else {
+                    0
+                };
+                self.status = (self.status & !(SIE | SPIE | SPP)) | interrupt_stack | previous_mode;
+                (Privilege::Supervisor, self.stvec)
             } else {
-                0
+                self.mepc = epc & !3;
+                self.mcause = cause;
+                self.mtval = value;
+                let interrupt_stack = if self.status & MIE != 0 { MPIE } else { 0 };
+                self.status =
+                    (self.status & !(MIE | MPIE | MPP)) | interrupt_stack | ((from as u64) << 11);
+                (Privilege::Machine, self.mtvec)
             };
-            self.status = (self.status & !(SIE | SPIE | SPP)) | interrupt_stack | previous_mode;
-            (Privilege::Supervisor, self.stvec)
-        } else {
-            self.mepc = epc & !3;
-            self.mcause = cause;
-            self.mtval = value;
-            let interrupt_stack = if self.status & MIE != 0 { MPIE } else { 0 };
-            self.status =
-                (self.status & !(MIE | MPIE | MPP)) | interrupt_stack | ((from as u64) << 11);
-            (Privilege::Machine, self.mtvec)
-        };
         // Synchronous exceptions use BASE even when MODE says vectored.
         (target.0, target.1 & !3)
+    }
+
+    /// Refresh device-driven pending bits, keeping software-set SSIP.
+    pub(super) fn set_pending(&mut self, device_bits: u64) {
+        self.mip = (self.mip & SSIP) | (device_bits & INTERRUPT_BITS & !SSIP);
+    }
+
+    /// Take the highest-priority enabled pending interrupt, if the hart
+    /// may take it now. Machine interrupts are taken when running below
+    /// machine mode, or in machine mode with `mstatus.MIE` set. There is
+    /// no `mideleg` yet, so every interrupt enters the machine handler;
+    /// vectored `mtvec` jumps to `BASE + 4 * cause`.
+    pub(super) fn take_interrupt(
+        &mut self,
+        from: Privilege,
+        epc: u64,
+    ) -> Option<(Privilege, u64, u64)> {
+        if from == Privilege::Machine && self.status & MIE == 0 {
+            return None;
+        }
+        let ready = self.mip & self.mie;
+        let bit = INTERRUPT_ORDER.iter().copied().find(|b| ready & b != 0)?;
+        let cause = bit.trailing_zeros() as u64;
+        // Interrupts are never delegated (no mideleg yet).
+        let (to, entry) = self.enter(from, cause, epc, 0, false);
+        self.mcause = cause | (1 << 63);
+        let entry = if self.mtvec & 3 == 1 {
+            entry.wrapping_add(4 * cause)
+        } else {
+            entry
+        };
+        Some((to, entry, cause))
     }
 
     fn read(&self, number: u32) -> Option<u64> {
@@ -123,6 +179,8 @@ impl Csrs {
             0x142 => self.scause,
             0x143 => self.stval,
             0x300 => self.status | UXL64 | SXL64,
+            0x304 => self.mie,
+            0x344 => self.mip,
             0x302 => self.medeleg,
             0x305 => self.mtvec,
             0x340 => self.mscratch,
@@ -147,6 +205,10 @@ impl Csrs {
                     self.status &= !MPP;
                 }
             }
+            0x304 => self.mie = value & INTERRUPT_BITS,
+            // Device-driven mip bits are refreshed by the CPU each step;
+            // software writes only stick for supervisor software pending.
+            0x344 => self.mip = (self.mip & !SSIP) | (value & SSIP),
             0x302 => self.medeleg = value & DELEGATED_EXCEPTIONS,
             0x305 => self.mtvec = vec_base_mode(value),
             0x340 => self.mscratch = value,

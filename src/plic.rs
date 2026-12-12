@@ -125,13 +125,13 @@ impl Plic {
         if size != 4 {
             return None;
         }
-        let value = if offset < 4 * u64::from(SOURCES + 1) && offset % 4 == 0 {
+        let value = if offset < 4 * u64::from(SOURCES + 1) && offset.is_multiple_of(4) {
             self.priority[(offset / 4) as usize]
         } else if offset == PENDING {
             self.pending
         } else if (ENABLE..ENABLE + 0x80 * CONTEXTS as u64).contains(&offset) {
             let context = ((offset - ENABLE) / 0x80) as usize;
-            if (offset - ENABLE) % 0x80 == 0 {
+            if (offset - ENABLE).is_multiple_of(0x80) {
                 self.enable[context]
             } else {
                 0
@@ -158,7 +158,7 @@ impl Plic {
             return false;
         }
         let value = value as u32;
-        if offset < 4 * u64::from(SOURCES + 1) && offset % 4 == 0 {
+        if offset < 4 * u64::from(SOURCES + 1) && offset.is_multiple_of(4) {
             let source = (offset / 4) as u32;
             if Self::valid(source) {
                 self.priority[source as usize] = value & 7;
@@ -167,7 +167,7 @@ impl Plic {
             // Pending bits are read-only from software.
         } else if (ENABLE..ENABLE + 0x80 * CONTEXTS as u64).contains(&offset) {
             let context = ((offset - ENABLE) / 0x80) as usize;
-            if (offset - ENABLE) % 0x80 == 0 {
+            if (offset - ENABLE).is_multiple_of(0x80) {
                 self.enable[context] = value & !1;
             }
         } else if offset >= CONTEXT_REGS {

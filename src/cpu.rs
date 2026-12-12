@@ -5,8 +5,10 @@ use privilege::Csrs;
 pub use privilege::Privilege;
 
 use crate::{
+    clint::{CLINT_BASE, CLINT_SIZE, Clint},
     elf::{ElfError, load_elf},
     memory::{Memory, MemoryError},
+    plic::{PLIC_BASE, PLIC_SIZE, Plic},
 };
 
 /// Synchronous stop conditions reported by the reference interpreter.
@@ -35,9 +37,21 @@ pub enum HartStep {
         to: Privilege,
         cause: u64,
     },
+    /// An enabled pending interrupt entered the machine handler instead
+    /// of retiring an instruction. `cause` is the interrupt code (for
+    /// example 7 for machine timer, 11 for machine external).
+    TookInterrupt {
+        from: Privilege,
+        to: Privilege,
+        cause: u64,
+    },
 }
 
-/// A single RV64 hart with flat RAM and no devices.
+/// A single RV64 hart with flat RAM plus CLINT and PLIC devices.
+///
+/// The CLINT sits at [`CLINT_BASE`] and the PLIC at [`PLIC_BASE`] in the
+/// guest physical map; loads and stores there go to the devices instead
+/// of RAM. `mtime` ticks once per retired instruction.
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
@@ -45,6 +59,8 @@ pub struct Cpu {
     csrs: Csrs,
     allow_misaligned_data: bool,
     pub memory: Memory,
+    pub clint: Clint,
+    pub plic: Plic,
 }
 
 impl Cpu {
@@ -56,6 +72,8 @@ impl Cpu {
             csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory: Memory::new(memory_size),
+            clint: Clint::new(),
+            plic: Plic::new(),
         }
     }
 
@@ -69,6 +87,8 @@ impl Cpu {
             csrs: Csrs::default(),
             allow_misaligned_data: false,
             memory,
+            clint: Clint::new(),
+            plic: Plic::new(),
         })
     }
 
@@ -101,8 +121,18 @@ impl Cpu {
 
     /// Execute one instruction, routing any synchronous exception into a guest handler.
     pub fn step_hart(&mut self) -> HartStep {
+        self.refresh_pending();
+        if let Some((to, entry, cause)) = self.csrs.take_interrupt(self.mode, self.pc) {
+            let from = self.mode;
+            self.mode = to;
+            self.pc = entry;
+            return HartStep::TookInterrupt { from, to, cause };
+        }
         match self.step() {
-            Ok(()) => HartStep::Retired,
+            Ok(()) => {
+                self.clint.tick(1);
+                HartStep::Retired
+            }
             Err(trap) => {
                 let from = self.mode;
                 let (cause, value) = self.exception_details(trap);
@@ -111,6 +141,54 @@ impl Cpu {
                 self.pc = entry;
                 HartStep::TookException { from, to, cause }
             }
+        }
+    }
+
+    /// Mirror CLINT and PLIC output lines into `mip`.
+    fn refresh_pending(&mut self) {
+        let mut bits = 0;
+        if self.clint.software_pending() {
+            bits |= privilege::MSIP;
+        }
+        if self.clint.timer_pending() {
+            bits |= privilege::MTIP;
+        }
+        if self.plic.external_pending(0) {
+            bits |= privilege::MEIP;
+        }
+        if self.plic.external_pending(1) {
+            bits |= privilege::SEIP;
+        }
+        self.csrs.set_pending(bits);
+    }
+
+    fn device_read(&mut self, address: u64, size: usize) -> Option<Result<u64, Trap>> {
+        let miss = || Trap::Memory(MemoryError { address, size });
+        if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&address) {
+            Some(self.clint.read(address - CLINT_BASE, size).ok_or_else(miss))
+        } else if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&address) {
+            Some(self.plic.read(address - PLIC_BASE, size).ok_or_else(miss))
+        } else {
+            None
+        }
+    }
+
+    fn device_write(&mut self, address: u64, size: usize, value: u64) -> Option<Result<(), Trap>> {
+        let miss = || Err(Trap::Memory(MemoryError { address, size }));
+        if (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&address) {
+            Some(if self.clint.write(address - CLINT_BASE, size, value) {
+                Ok(())
+            } else {
+                miss()
+            })
+        } else if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&address) {
+            Some(if self.plic.write(address - PLIC_BASE, size, value) {
+                Ok(())
+            } else {
+                miss()
+            })
+        } else {
+            None
         }
     }
 
@@ -172,9 +250,14 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                let mut bytes = [0; 8];
-                bytes[..size].copy_from_slice(self.memory.read(address, size)?);
-                let raw = u64::from_le_bytes(bytes);
+                let raw = match self.device_read(address, size) {
+                    Some(result) => result?,
+                    None => {
+                        let mut bytes = [0; 8];
+                        bytes[..size].copy_from_slice(self.memory.read(address, size)?);
+                        u64::from_le_bytes(bytes)
+                    }
+                };
                 let shift = (8 - size) * 8;
                 Some(if f3 < 4 {
                     (((raw << shift) as i64) >> shift) as u64
@@ -189,7 +272,10 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                self.memory.write(address, &y.to_le_bytes()[..size])?;
+                match self.device_write(address, size, y) {
+                    Some(result) => result?,
+                    None => self.memory.write(address, &y.to_le_bytes()[..size])?,
+                }
                 None
             }
             0x37 => Some(sx(instruction & 0xffff_f000, 32)),

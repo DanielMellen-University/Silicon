@@ -3,7 +3,7 @@ mod mmu;
 mod privilege;
 
 pub use mmu::Access;
-use mmu::Fault;
+use mmu::{Fault, PAGE_SIZE};
 use privilege::Csrs;
 pub use privilege::Privilege;
 
@@ -214,26 +214,64 @@ impl Cpu {
             })
     }
 
+    /// Translate both pages of a misaligned access that crosses a page
+    /// boundary. Returns the physical address of the second part and its
+    /// offset into the access, or `None` when the access fits one page.
+    fn second_page(
+        &mut self,
+        address: u64,
+        size: usize,
+        access: Access,
+    ) -> Result<Option<(u64, usize)>, Trap> {
+        let head = PAGE_SIZE - (address & (PAGE_SIZE - 1));
+        if head >= size as u64 {
+            return Ok(None);
+        }
+        let physical = self.translate(address.wrapping_add(head), size, access)?;
+        Ok(Some((physical, head as usize)))
+    }
+
     fn load(&mut self, address: u64, size: usize) -> Result<u64, Trap> {
         let physical = self.translate(address, size, Access::Load)?;
+        let second = self.second_page(address, size, Access::Load)?;
         let miss = Trap::Memory(MemoryError { address, size });
-        if let Some(result) = self.device_read(physical, size) {
-            return result.map_err(|_| miss);
-        }
         let mut bytes = [0; 8];
-        bytes[..size].copy_from_slice(self.memory.read(physical, size).map_err(|_| miss)?);
+        match second {
+            None => {
+                if let Some(result) = self.device_read(physical, size) {
+                    return result.map_err(|_| miss);
+                }
+                bytes[..size].copy_from_slice(self.memory.read(physical, size).map_err(|_| miss)?);
+            }
+            Some((tail, head)) => {
+                bytes[..head].copy_from_slice(self.memory.read(physical, head).map_err(|_| miss)?);
+                bytes[head..size]
+                    .copy_from_slice(self.memory.read(tail, size - head).map_err(|_| miss)?);
+            }
+        }
         Ok(u64::from_le_bytes(bytes))
     }
 
     fn store(&mut self, address: u64, size: usize, value: u64) -> Result<(), Trap> {
         let physical = self.translate(address, size, Access::Store)?;
+        let second = self.second_page(address, size, Access::Store)?;
         let miss = Trap::Memory(MemoryError { address, size });
-        match self.device_write(physical, size, value) {
-            Some(result) => result.map_err(|_| miss),
-            None => self
-                .memory
-                .write(physical, &value.to_le_bytes()[..size])
-                .map_err(|_| miss),
+        let bytes = &value.to_le_bytes()[..size];
+        match second {
+            None => match self.device_write(physical, size, value) {
+                Some(result) => result.map_err(|_| miss),
+                None => self.memory.write(physical, bytes).map_err(|_| miss),
+            },
+            Some((tail, head)) => {
+                // Check both parts first so a failed store writes nothing.
+                self.memory
+                    .read(physical, head)
+                    .and(self.memory.read(tail, size - head))
+                    .map_err(|_| miss)?;
+                self.memory.write(physical, &bytes[..head]).unwrap();
+                self.memory.write(tail, &bytes[head..]).unwrap();
+                Ok(())
+            }
         }
     }
 
@@ -661,6 +699,62 @@ mod tests {
         assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
         assert_eq!(cpu.pc(), 0);
         assert_eq!(cpu.memory.read(13, 3).unwrap(), &[0; 3]);
+    }
+
+    /// Supervisor hart with Sv39 on: code at virtual 0 is physical 0 and
+    /// virtual pages 0x5000 and 0x6000 are physical 0x8000 and 0xa000.
+    fn split_pages() -> Cpu {
+        let mut cpu = Cpu::new(0x10000, 0).with_misaligned_data();
+        let pte = |physical: u64, flags: u64| ((physical >> 12) << 10) | flags;
+        for (address, entry) in [
+            (0x1000, pte(0x2000, 1)),
+            (0x2000, pte(0x3000, 1)),
+            (0x3000, pte(0, 0xcb)),              // V R X A D
+            (0x3000 + 5 * 8, pte(0x8000, 0xc7)), // V R W A D
+            (0x3000 + 6 * 8, pte(0xa000, 0xc7)),
+        ] {
+            cpu.memory.write(address, &u64::to_le_bytes(entry)).unwrap();
+        }
+        cpu.set_reg(5, (8 << 60) | 1);
+        emit(&mut cpu, 0, csr_word(0x180, 1, 5, 0));
+        cpu.step().unwrap();
+        cpu.mode = Privilege::Supervisor;
+        cpu.pc = 0;
+        cpu
+    }
+
+    #[test]
+    fn misaligned_accesses_split_across_pages() {
+        let mut cpu = split_pages();
+        cpu.set_reg(1, 0x5ffc);
+        cpu.set_reg(2, 0x1122_3344_5566_7788);
+        emit(&mut cpu, 0, 0x0020_b023); // sd x2, 0(x1)
+        emit(&mut cpu, 4, 0x0000_b183); // ld x3, 0(x1)
+        cpu.step().unwrap();
+        assert_eq!(
+            cpu.memory.read(0x8ffc, 4).unwrap(),
+            &[0x88, 0x77, 0x66, 0x55]
+        );
+        assert_eq!(
+            cpu.memory.read(0xa000, 4).unwrap(),
+            &[0x44, 0x33, 0x22, 0x11]
+        );
+        cpu.step().unwrap();
+        assert_eq!(cpu.reg(3), 0x1122_3344_5566_7788);
+
+        let mut cpu = split_pages();
+        cpu.memory.write(0x3000 + 6 * 8, &[0; 8]).unwrap();
+        cpu.set_reg(1, 0x5ffc);
+        cpu.set_reg(2, u64::MAX);
+        emit(&mut cpu, 0, 0x0020_b023);
+        assert_eq!(
+            cpu.step(),
+            Err(Trap::PageFault {
+                access: Access::Store,
+                address: 0x6000
+            })
+        );
+        assert_eq!(cpu.memory.read(0x8ffc, 4).unwrap(), &[0; 4]);
     }
 
     #[test]

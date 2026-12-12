@@ -44,6 +44,7 @@ pub(super) enum Fault {
 }
 
 const PAGE_SHIFT: u32 = 12;
+pub(super) const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const LEVELS: u32 = 3;
 const VPN_BITS: u32 = 9;
 const V: u64 = 1 << 0;

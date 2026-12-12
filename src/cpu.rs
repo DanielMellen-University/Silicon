@@ -214,6 +214,29 @@ impl Cpu {
             })
     }
 
+    fn load(&mut self, address: u64, size: usize) -> Result<u64, Trap> {
+        let physical = self.translate(address, size, Access::Load)?;
+        let miss = Trap::Memory(MemoryError { address, size });
+        if let Some(result) = self.device_read(physical, size) {
+            return result.map_err(|_| miss);
+        }
+        let mut bytes = [0; 8];
+        bytes[..size].copy_from_slice(self.memory.read(physical, size).map_err(|_| miss)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn store(&mut self, address: u64, size: usize, value: u64) -> Result<(), Trap> {
+        let physical = self.translate(address, size, Access::Store)?;
+        let miss = Trap::Memory(MemoryError { address, size });
+        match self.device_write(physical, size, value) {
+            Some(result) => result.map_err(|_| miss),
+            None => self
+                .memory
+                .write(physical, &value.to_le_bytes()[..size])
+                .map_err(|_| miss),
+        }
+    }
+
     fn exception_details(&self, trap: Trap) -> (u64, u64) {
         let opcode = || {
             let physical = self.csrs.translation(self.mode, Access::Fetch).peek(
@@ -283,14 +306,7 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                let raw = match self.device_read(address, size) {
-                    Some(result) => result?,
-                    None => {
-                        let mut bytes = [0; 8];
-                        bytes[..size].copy_from_slice(self.memory.read(address, size)?);
-                        u64::from_le_bytes(bytes)
-                    }
-                };
+                let raw = self.load(address, size)?;
                 let shift = (8 - size) * 8;
                 Some(if f3 < 4 {
                     (((raw << shift) as i64) >> shift) as u64
@@ -305,10 +321,7 @@ impl Cpu {
                 if !self.allow_misaligned_data {
                     check_data(address, size)?;
                 }
-                match self.device_write(address, size, y) {
-                    Some(result) => result?,
-                    None => self.memory.write(address, &y.to_le_bytes()[..size])?,
-                }
+                self.store(address, size, y)?;
                 None
             }
             0x37 => Some(sx(instruction & 0xffff_f000, 32)),

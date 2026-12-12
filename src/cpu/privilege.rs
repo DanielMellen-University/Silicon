@@ -63,13 +63,28 @@ pub(super) struct Csrs {
     satp: u64,
 }
 
+fn previous_machine_mode(status: u64) -> Privilege {
+    match (status & MPP) >> 11 {
+        1 => Privilege::Supervisor,
+        3 => Privilege::Machine,
+        _ => Privilege::User,
+    }
+}
+
 fn vec_base_mode(value: u64) -> u64 {
     if value & 3 > 1 { value & !3 } else { value }
 }
 
 impl Csrs {
-    /// How an access by a hart running in `mode` translates.
-    pub(super) fn translation(&self, mode: Privilege, _access: Access) -> Translation {
+    /// How an access by a hart running in `mode` translates. Machine-mode
+    /// loads and stores with `MPRV` set translate as if in `MPP`.
+    pub(super) fn translation(&self, mode: Privilege, access: Access) -> Translation {
+        let mode =
+            if mode == Privilege::Machine && access != Access::Fetch && self.status & MPRV != 0 {
+                previous_machine_mode(self.status)
+            } else {
+                mode
+            };
         Translation {
             satp: self.satp,
             mode,
@@ -82,11 +97,7 @@ impl Csrs {
         if mode != Privilege::Machine {
             return None;
         }
-        let to = match (self.status & MPP) >> 11 {
-            1 => Privilege::Supervisor,
-            3 => Privilege::Machine,
-            _ => Privilege::User,
-        };
+        let to = previous_machine_mode(self.status);
         let previous = self.status & MPIE != 0;
         self.status = (self.status & !(MIE | MPP)) | MPIE;
         if previous {
@@ -344,6 +355,26 @@ mod tests {
             (Privilege::Supervisor, 0x200)
         );
         assert_eq!((csrs.scause, csrs.stval, csrs.sepc), (13, 0x1234, 0x40));
+    }
+
+    #[test]
+    fn mprv_translates_machine_data_accesses_as_mpp() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x300, MPRV | (1 << 11) | SUM).unwrap();
+        let data = csrs.translation(Privilege::Machine, Access::Store);
+        assert_eq!(
+            (data.mode, data.sum, data.mxr),
+            (Privilege::Supervisor, true, false)
+        );
+        let fetch = csrs.translation(Privilege::Machine, Access::Fetch);
+        assert_eq!(fetch.mode, Privilege::Machine);
+        let user = csrs.translation(Privilege::User, Access::Load);
+        assert_eq!(user.mode, Privilege::User);
+        csrs.write(0x300, MPRV | MPP).unwrap();
+        assert_eq!(
+            csrs.translation(Privilege::Machine, Access::Load).mode,
+            Privilege::Machine
+        );
     }
 
     #[test]

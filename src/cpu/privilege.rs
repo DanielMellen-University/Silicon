@@ -28,7 +28,9 @@ const SXL64: u64 = 2 << 34;
 /// `satp.MODE` values this hart accepts: Bare and Sv39.
 const SATP_BARE: u64 = 0;
 pub(super) const SATP_SV39: u64 = 8;
-const DELEGATED_EXCEPTIONS: u64 = 0x03ff; // Synchronous exception causes below machine ECALL.
+/// Synchronous causes below machine ECALL, plus instruction, load and
+/// store page faults (12, 13 and 15).
+const DELEGATED_EXCEPTIONS: u64 = 0x03ff | (1 << 12) | (1 << 13) | (1 << 15);
 /// Interrupt cause bits shared by `mie` and `mip`.
 pub(super) const SSIP: u64 = 1 << 1;
 pub(super) const MSIP: u64 = 1 << 3;
@@ -317,6 +319,19 @@ mod tests {
         csrs.write(0x300, TVM | MXR).unwrap();
         assert_eq!(csrs.read(0x300), Some(TVM | MXR | UXL64 | SXL64));
         assert_eq!(csrs.read(0x100), Some(MXR | UXL64));
+    }
+
+    #[test]
+    fn medeleg_accepts_page_faults_but_not_machine_calls() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x302, u64::MAX).unwrap();
+        assert_eq!(csrs.read(0x302), Some(0xb3ff));
+        csrs.write(0x105, 0x200).unwrap();
+        assert_eq!(
+            csrs.take_exception(Privilege::User, 13, 0x40, 0x1234),
+            (Privilege::Supervisor, 0x200)
+        );
+        assert_eq!((csrs.scause, csrs.stval, csrs.sepc), (13, 0x1234, 0x40));
     }
 
     #[test]

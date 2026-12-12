@@ -17,9 +17,11 @@ const MPIE: u64 = 1 << 7;
 const SPP: u64 = 1 << 8;
 const MPP: u64 = 3 << 11;
 const MPRV: u64 = 1 << 17;
+const SUM: u64 = 1 << 18;
+const MXR: u64 = 1 << 19;
 const TVM: u64 = 1 << 20;
 const TSR: u64 = 1 << 22;
-const S_FIELDS: u64 = SIE | SPIE | SPP;
+const S_FIELDS: u64 = SIE | SPIE | SPP | SUM | MXR;
 const M_FIELDS: u64 = S_FIELDS | MIE | MPIE | MPP | MPRV | TVM | TSR;
 const UXL64: u64 = 2 << 32;
 const SXL64: u64 = 2 << 34;
@@ -305,6 +307,16 @@ mod tests {
         assert_eq!(csrs.read(0x300), Some(UXL64 | SXL64 | MIE | SIE));
         csrs.write(0x141, 0xff).unwrap();
         assert_eq!(csrs.read(0x141), Some(0xfc));
+    }
+
+    #[test]
+    fn sum_and_mxr_show_in_both_status_views_but_tvm_is_machine_only() {
+        let mut csrs = Csrs::default();
+        csrs.write(0x100, SUM | MXR | TVM).unwrap();
+        assert_eq!(csrs.read(0x100), Some(SUM | MXR | UXL64));
+        csrs.write(0x300, TVM | MXR).unwrap();
+        assert_eq!(csrs.read(0x300), Some(TVM | MXR | UXL64 | SXL64));
+        assert_eq!(csrs.read(0x100), Some(MXR | UXL64));
     }
 
     #[test]

@@ -132,8 +132,8 @@ fn software_interrupt_and_mie_gating() {
             cause: 3
         }
     );
-    let _ = CLINT_BASE;
-    let _ = PLIC_BASE;
+    assert_eq!(CLINT_BASE, 0x0200_0000);
+    assert_eq!(PLIC_BASE, 0x0c00_0000);
 }
 
 #[test]

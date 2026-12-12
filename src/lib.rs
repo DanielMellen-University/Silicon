@@ -13,6 +13,7 @@
 //! assert_eq!(cpu.pc(), 4);
 //! ```
 
+pub mod clint;
 pub mod cpu;
 pub mod elf;
 pub mod memory;

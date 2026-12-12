@@ -16,6 +16,13 @@ const U: u64 = 1 << 4;
 const A: u64 = 1 << 6;
 const D: u64 = 1 << 7;
 
+const SUM: u64 = 1 << 18;
+const MXR: u64 = 1 << 19;
+const TVM: u64 = 1 << 20;
+
+const NOP: u32 = 0x0000_0013;
+const SFENCE_VMA: u32 = 0x1200_0073;
+
 fn csr(csr: u32, op: u32, source: u32, destination: u32) -> u32 {
     csr << 20 | source << 15 | op << 12 | destination << 7 | 0x73
 }
@@ -295,4 +302,199 @@ fn malformed_leaves_fault() {
             "{physical:#x} level {level}"
         );
     }
+}
+
+#[test]
+fn permission_checks_follow_mode_sum_and_mxr() {
+    use Privilege::{Supervisor, User};
+    let target = 0x60_0000;
+    let load = ld(6, 5, 0);
+    let store = sd(7, 5, 0);
+    let fetch = jr(5);
+    // (mode, extra mstatus bits, target page flags, access, fault cause)
+    let cases = [
+        (Supervisor, 0, R, store, Some(15)),
+        (Supervisor, 0, R | W, store, None),
+        (Supervisor, 0, R, fetch, Some(12)),
+        (Supervisor, 0, X, load, Some(13)),
+        (Supervisor, MXR, X, load, None),
+        (Supervisor, MXR, X, store, Some(15)),
+        (User, 0, R | W | X, load, Some(13)),
+        (User, 0, R | W | X, fetch, Some(12)),
+        (User, 0, U | R, load, None),
+        (User, SUM, U | R, store, Some(15)),
+        (Supervisor, 0, U | R | W, load, Some(13)),
+        (Supervisor, 0, U | R | W, store, Some(15)),
+        (Supervisor, SUM, U | R | W, load, None),
+        (Supervisor, SUM, U | R | W, store, None),
+        (Supervisor, SUM, U | R | X, fetch, Some(12)),
+        (Supervisor, 0, U | X, fetch, Some(12)),
+    ];
+    for (mode, status, flags, word, cause) in cases {
+        let mut guest = guest_running(mode, &[word]);
+        guest.map(target, 0x10_2000, 0, flags);
+        guest.emit(0x10_2000, &[NOP]);
+        guest.cpu.set_reg(5, target);
+        guest.enter(mode, status, CODE);
+        let context = format!("{mode:?} status={status:#x} flags={flags:#x} {word:#010x}");
+        if word == fetch {
+            assert_eq!(guest.step(), HartStep::Retired, "{context}");
+        }
+        match cause {
+            None => {
+                assert_eq!(guest.step(), HartStep::Retired, "{context}");
+                assert_eq!(guest.cpu.privilege(), mode, "{context}");
+            }
+            Some(cause) => {
+                let epc = if word == fetch { target } else { CODE };
+                assert_eq!(guest.machine_fault(mode, cause), (epc, target), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mprv_translates_machine_loads_and_stores_but_not_fetches() {
+    let data = 0x60_0000;
+    let missing = 0x70_0000;
+    let mut guest = Guest::new();
+    guest.map(data, 0x10_2000, 0, R | W);
+    guest.put(0x10_2000, 41);
+    guest.put(0x10_3000, 42);
+    let cpu = &mut guest.cpu;
+    cpu.set_reg(1, SV39 | (ROOT >> 12));
+    cpu.set_reg(2, HANDLER);
+    cpu.set_reg(3, (1 << 17) | (1 << 11)); // MPRV, MPP = S
+    cpu.set_reg(4, (1 << 17) | (3 << 11)); // MPRV, MPP = M
+    cpu.set_reg(5, data);
+    cpu.set_reg(7, 0x10_3000);
+    cpu.set_reg(9, missing);
+    // Machine code runs from physical 0, which no PTE maps.
+    guest.emit(
+        0,
+        &[
+            csr(0x180, 1, 1, 0), // csrw satp, x1
+            csr(0x305, 1, 2, 0), // csrw mtvec, x2
+            csr(0x300, 1, 3, 0), // csrw mstatus, x3
+            ld(6, 5, 0),         // as S: physical 0x10_2000
+            csr(0x300, 1, 4, 0), // csrw mstatus, x4
+            ld(8, 7, 0),         // as M: physical 0x10_3000
+            csr(0x300, 1, 3, 0), // csrw mstatus, x3
+            sd(6, 9, 0),         // as S: unmapped
+        ],
+    );
+    for _ in 0..7 {
+        assert_eq!(guest.step(), HartStep::Retired);
+    }
+    assert_eq!((guest.cpu.reg(6), guest.cpu.reg(8)), (41, 42));
+    assert_eq!(
+        guest.machine_fault(Privilege::Machine, 15),
+        (7 * 4, missing)
+    );
+}
+
+#[test]
+fn sfence_vma_after_remapping_reads_the_new_page() {
+    let data = 0x60_0000;
+    let window = 0x70_0000;
+    let mut guest = guest_running(
+        Privilege::Supervisor,
+        &[ld(6, 5, 0), sd(8, 9, 0), SFENCE_VMA | 5 << 15, ld(7, 5, 0)],
+    );
+    let leaf = guest.map(data, 0x10_2000, 0, R | W);
+    // The supervisor edits its own page table through this window.
+    guest.map(window, leaf & !0xfff, 0, R | W);
+    guest.put(0x10_2000, 1);
+    guest.put(0x10_3000, 2);
+    let remapped = pte(0x10_3000, V | R | W);
+    guest.cpu.set_reg(5, data);
+    guest.cpu.set_reg(8, remapped);
+    guest.cpu.set_reg(9, window | (leaf & 0xfff));
+    guest.enter(Privilege::Supervisor, 0, CODE);
+    for _ in 0..4 {
+        assert_eq!(guest.step(), HartStep::Retired);
+    }
+    assert_eq!((guest.cpu.reg(6), guest.cpu.reg(7)), (1, 2));
+    assert_eq!(guest.get(leaf), remapped | A);
+}
+
+#[test]
+fn tvm_traps_supervisor_satp_access_and_sfence_vma() {
+    let read_satp = csr(0x180, 2, 0, 6);
+    for word in [read_satp, SFENCE_VMA] {
+        let mut guest = guest_running(Privilege::Supervisor, &[word]);
+        guest.enter(Privilege::Supervisor, 0, CODE);
+        assert_eq!(guest.step(), HartStep::Retired);
+
+        let mut guest = guest_running(Privilege::Supervisor, &[word]);
+        guest.enter(Privilege::Supervisor, TVM, CODE);
+        assert_eq!(
+            guest.machine_fault(Privilege::Supervisor, 2),
+            (CODE, u64::from(word))
+        );
+    }
+    let mut guest = guest_running(Privilege::Supervisor, &[read_satp]);
+    guest.enter(Privilege::Supervisor, 0, CODE);
+    assert_eq!(guest.step(), HartStep::Retired);
+    assert_eq!(guest.cpu.reg(6), SV39 | (ROOT >> 12));
+
+    let mut guest = guest_running(Privilege::User, &[SFENCE_VMA]);
+    guest.enter(Privilege::User, 0, CODE);
+    assert_eq!(guest.machine_fault(Privilege::User, 2).0, CODE);
+}
+
+#[test]
+fn delegated_page_faults_run_the_supervisor_handler() {
+    use Privilege::{Supervisor, User};
+    let handler = 0x45_0000;
+    let missing = 0x50_0000;
+    let page_faults = (1 << 12) | (1 << 13) | (1 << 15);
+    for (mode, word, cause) in [
+        (Supervisor, ld(6, 5, 0), 13),
+        (User, sd(6, 5, 0), 15),
+        (User, jr(5), 12),
+    ] {
+        let mut guest = guest_running(mode, &[word]);
+        guest.map(handler, 0x10_3000, 0, R | X);
+        guest.emit(
+            0x10_3000,
+            &[
+                csr(0x141, 2, 0, 29), // csrr x29, sepc
+                csr(0x142, 2, 0, 30), // csrr x30, scause
+                csr(0x143, 2, 0, 31), // csrr x31, stval
+            ],
+        );
+        guest.medeleg = page_faults;
+        guest.stvec = handler;
+        guest.cpu.set_reg(5, missing);
+        guest.enter(mode, 0, CODE);
+        let epc = if cause == 12 {
+            assert_eq!(guest.step(), HartStep::Retired);
+            missing
+        } else {
+            CODE
+        };
+        assert_eq!(
+            guest.step(),
+            HartStep::TookException {
+                from: mode,
+                to: Supervisor,
+                cause
+            }
+        );
+        assert_eq!(guest.cpu.pc(), handler);
+        for _ in 0..3 {
+            assert_eq!(guest.step(), HartStep::Retired);
+        }
+        let registers = (guest.cpu.reg(29), guest.cpu.reg(30), guest.cpu.reg(31));
+        assert_eq!(registers, (epc, cause, missing), "{mode:?} {cause}");
+    }
+
+    // A page fault left out of medeleg still goes to machine mode.
+    let mut guest = guest_running(Supervisor, &[sd(6, 5, 0)]);
+    guest.medeleg = 1 << 13;
+    guest.stvec = handler;
+    guest.cpu.set_reg(5, missing);
+    guest.enter(Supervisor, 0, CODE);
+    assert_eq!(guest.machine_fault(Supervisor, 15), (CODE, missing));
 }

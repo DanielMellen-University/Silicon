@@ -334,79 +334,108 @@ impl Jit {
         (0, true)
     }
 
-    /// Run the block at the PC natively if that is exact. Returns the
-    /// steps taken and whether the next step belongs to the interpreter.
+    /// Run translated blocks from the PC for as long as that is exact,
+    /// going straight from one block to the next. Returns the steps taken
+    /// and whether the next step belongs to the interpreter.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn run_block(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, bool) {
-        let interpret = (0, true);
-        let pc = cpu.pc();
-        let Some(physical) = cpu.block_entry() else {
-            return interpret;
+        let Some(mut physical) = cpu.block_entry() else {
+            return (0, true);
         };
-        let key = (pc, physical);
-        match self
-            .blocks
-            .get(&key)
-            .map(|block| block.matches(cpu, physical))
-        {
-            Some(true) => self.stats.hits += 1,
-            Some(false) => {
-                self.stats.stale += 1;
-                self.translate(cpu, key);
+        // Native code changes no privilege, paging or interrupt state
+        // except the timer line, so these hold for the whole chain.
+        let limit = cpu.direct_ram_limit();
+        let fetch_bare = cpu.fetch_is_bare();
+        let timer = cpu.clint.timer_pending();
+        let mut total = 0;
+        loop {
+            let pc = cpu.pc();
+            let block = self.lookup(cpu, (pc, physical));
+            let Some(code) = block.code.as_ref() else {
+                return (total, true);
+            };
+            if block.len > budget - total || !timer_steady(cpu, block.len) {
+                return (total, true);
             }
-            None => {
-                self.stats.misses += 1;
-                if self.blocks.len() >= self.capacity {
-                    self.stats.evicted += self.blocks.len() as u64;
-                    self.blocks.clear();
+            let mut context = Context {
+                next_pc: pc,
+                exit: 0,
+                value: 0,
+                ram: cpu.memory.bytes_mut().as_mut_ptr(),
+                limit,
+                cpu: std::ptr::null_mut(),
+                pc,
+                code_start: physical,
+                code_end: physical + 4 * block.len,
+            };
+            let registers = cpu.registers_ptr();
+            context.cpu = cpu;
+            // SAFETY: the buffer holds a translated block, which reads and
+            // writes the 32 registers, guest RAM below the context's limit
+            // and the context, and calls `access` for anything else. `cpu`
+            // is not used until the block returns.
+            let retired =
+                unsafe { code.entry()(registers, std::ptr::from_mut(&mut context).cast::<u64>()) };
+            let exit = Exit::ALL
+                .into_iter()
+                .find(|exit| *exit as u64 == context.exit)
+                .expect("translated code reports an exit");
+            self.stats.exits[exit.index()] += 1;
+            if retired == 0 {
+                return (total, true);
+            }
+            cpu.finish_block(context.next_pc, retired);
+            self.stats.block_runs += 1;
+            self.stats.native_steps += retired;
+            total += retired;
+            if !matches!(
+                exit,
+                Exit::BranchTaken | Exit::BranchNotTaken | Exit::Jump | Exit::End
+            ) {
+                return (total, exit.needs_interpreter());
+            }
+            if total == budget || cpu.clint.timer_pending() != timer {
+                return (total, false);
+            }
+            physical = if fetch_bare {
+                cpu.pc()
+            } else {
+                match cpu.block_entry() {
+                    Some(physical) => physical,
+                    None => return (total, true),
                 }
-                self.translate(cpu, key);
-            }
+            };
         }
-        let block = &self.blocks[&key];
-        let Some(code) = block.code.as_ref() else {
-            return interpret;
-        };
-        if block.len > budget || !timer_steady(cpu, block.len) {
-            return interpret;
-        }
-        let mut context = Context {
-            next_pc: pc,
-            exit: 0,
-            value: 0,
-            ram: cpu.memory.bytes_mut().as_mut_ptr(),
-            limit: cpu.direct_ram_limit(),
-            cpu: std::ptr::null_mut(),
-            pc,
-            code_start: physical,
-            code_end: physical + 4 * block.len,
-        };
-        let registers = cpu.registers_ptr();
-        context.cpu = cpu;
-        // SAFETY: the buffer holds a translated block, which reads and
-        // writes the 32 registers, guest RAM below the context's limit
-        // and the context, and calls `access` for anything else. `cpu` is
-        // not used until the block returns.
-        let retired =
-            unsafe { code.entry()(registers, std::ptr::from_mut(&mut context).cast::<u64>()) };
-        let exit = Exit::ALL
-            .into_iter()
-            .find(|exit| *exit as u64 == context.exit)
-            .expect("translated code reports an exit");
-        self.stats.exits[exit.index()] += 1;
-        if retired == 0 {
-            return interpret;
-        }
-        cpu.finish_block(context.next_pc, retired);
-        self.stats.block_runs += 1;
-        self.stats.native_steps += retired;
-        (retired, exit.needs_interpreter())
     }
 
+    /// The current block for `key`, translated if it is missing or its
+    /// guest code changed.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn translate(&mut self, cpu: &Cpu, key: (u64, u64)) {
-        self.blocks.insert(key, Block::translate(cpu, key.0, key.1));
-        self.stats.translated += 1;
+    fn lookup(&mut self, cpu: &Cpu, key: (u64, u64)) -> &Block {
+        use std::collections::hash_map::Entry;
+        if self.blocks.len() >= self.capacity && !self.blocks.contains_key(&key) {
+            self.stats.evicted += self.blocks.len() as u64;
+            self.blocks.clear();
+        }
+        let stats = &mut self.stats;
+        match self.blocks.entry(key) {
+            Entry::Occupied(entry) => {
+                let block = entry.into_mut();
+                if block.matches(cpu, key.1) {
+                    stats.hits += 1;
+                } else {
+                    stats.stale += 1;
+                    stats.translated += 1;
+                    *block = Block::translate(cpu, key.0, key.1);
+                }
+                block
+            }
+            Entry::Vacant(entry) => {
+                stats.misses += 1;
+                stats.translated += 1;
+                entry.insert(Block::translate(cpu, key.0, key.1))
+            }
+        }
     }
 }
 

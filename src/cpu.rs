@@ -231,6 +231,11 @@ impl Cpu {
         end.saturating_sub(7)
     }
 
+    /// Whether instruction fetch is untranslated.
+    pub(crate) fn fetch_is_bare(&self) -> bool {
+        self.csrs.translation(self.mode, Access::Fetch).is_bare()
+    }
+
     /// Physical address the PC would fetch from, without touching RAM.
     pub(crate) fn fetch_physical(&self, pc: u64) -> Option<u64> {
         self.csrs

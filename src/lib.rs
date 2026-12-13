@@ -4,7 +4,8 @@
 //! and user mode against checked flat RAM, with Sv39 paging, CLINT and
 //! PLIC interrupt devices, a UART and an optional virtio disk. Use
 //! [`cpu::Cpu::from_elf`] for static ELF executables. [`kernel`] holds
-//! Silicon's own tiny kernel and a runner that boots it.
+//! Silicon's own tiny kernel and a runner that boots it. [`jit`] runs
+//! straight-line blocks as native x86-64 code with the same results.
 //!
 //! ```
 //! use silicon::cpu::Cpu;
@@ -20,6 +21,7 @@ pub mod asm;
 pub mod clint;
 pub mod cpu;
 pub mod elf;
+pub mod jit;
 pub mod kernel;
 pub mod memory;
 pub mod plic;

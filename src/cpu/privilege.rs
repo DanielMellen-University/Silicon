@@ -185,6 +185,20 @@ impl Csrs {
         self.mip = (self.mip & SSIP) | (device_bits & INTERRUPT_BITS & !SSIP);
     }
 
+    /// Highest-priority interrupt the hart would take now, as its `mip` bit.
+    fn ready_interrupt(&self, from: Privilege) -> Option<u64> {
+        if from == Privilege::Machine && self.status & MIE == 0 {
+            return None;
+        }
+        let ready = self.mip & self.mie;
+        INTERRUPT_ORDER.iter().copied().find(|b| ready & b != 0)
+    }
+
+    /// Whether [`Csrs::take_interrupt`] would take an interrupt now.
+    pub(super) fn interrupt_ready(&self, from: Privilege) -> bool {
+        self.ready_interrupt(from).is_some()
+    }
+
     /// Take the highest-priority enabled pending interrupt, if the hart
     /// may take it now. Machine interrupts are taken when running below
     /// machine mode, or in machine mode with `mstatus.MIE` set. There is
@@ -195,11 +209,7 @@ impl Csrs {
         from: Privilege,
         epc: u64,
     ) -> Option<(Privilege, u64, u64)> {
-        if from == Privilege::Machine && self.status & MIE == 0 {
-            return None;
-        }
-        let ready = self.mip & self.mie;
-        let bit = INTERRUPT_ORDER.iter().copied().find(|b| ready & b != 0)?;
+        let bit = self.ready_interrupt(from)?;
         let cause = bit.trailing_zeros() as u64;
         // Interrupts are never delegated (no mideleg yet).
         let (to, entry) = self.enter(from, cause, epc, 0, false);

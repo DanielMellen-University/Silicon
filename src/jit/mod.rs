@@ -19,8 +19,10 @@
 //! their code, up to a fixed number of blocks, after which the cache is
 //! cleared and refilled. Before a cached block runs, its guest code is
 //! compared with RAM, so code the guest rewrote is translated again.
-//! `fence.i`, `sfence.vma` and `satp` accesses drop the whole cache. On
-//! targets other than x86-64 Linux every step is interpreted.
+//! `fence.i`, `sfence.vma` and `satp` accesses drop the whole cache.
+//! After a branch or jump the next block runs straight away, without a
+//! trip through the interpreter loop. On targets other than x86-64 Linux
+//! every step is interpreted.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod exec;

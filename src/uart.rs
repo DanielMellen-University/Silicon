@@ -23,6 +23,8 @@ use std::collections::VecDeque;
 
 /// Conventional physical base address of the UART (QEMU `virt` layout).
 pub const BASE_ADDRESS: u64 = 0x1000_0000;
+/// PLIC source the UART interrupt line drives (QEMU `virt` layout).
+pub const IRQ: u32 = 10;
 /// Number of byte-wide MMIO registers.
 pub const SIZE: u64 = 8;
 /// Depth of each of the transmit and receive FIFOs when enabled.

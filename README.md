@@ -25,8 +25,7 @@ and uses their virtual addresses as offsets into the caller-sized RAM.
 A breakpoint, environment call, illegal instruction, or failed access returns
 a trap to the caller, without advancing the program counter.
 
-There are no devices, C-extension compressed instructions,
-or JIT yet. The interpreter supports `FENCE.I` alongside RV64IM and traps
+There are no C-extension compressed instructions or JIT yet. The interpreter supports `FENCE.I` alongside RV64IM and traps
 unaligned data accesses by default. The test environment opts into unaligned
 data loads and stores; instruction addresses must still be 4-byte aligned.
 
@@ -62,6 +61,75 @@ than faulting when they are clear. There is no TLB: each access reads the
 tables from RAM, so `sfence.vma` only checks privilege (it is illegal in
 user mode, and in supervisor mode when `mstatus.TVM` is set). ASIDs are
 stored but have no effect. Only Bare and Sv39 modes are accepted.
+
+## Devices
+
+The CPU decodes these physical addresses to devices instead of RAM, using
+the QEMU `virt` layout:
+
+| Device | Base | PLIC source | Access |
+| --- | --- | --- | --- |
+| CLINT | `0x0200_0000` | none | 32 and 64 bit |
+| PLIC | `0x0c00_0000` | none | 32 bit |
+| UART (16550) | `0x1000_0000` | 10 | 8 bit |
+| Virtio block disk | `0x1000_1000` | 1 | 32 bit |
+
+The disk is optional: attach one with `Cpu::with_disk`. When the guest
+writes `QueueNotify`, the device runs its virtqueue against guest RAM.
+`mtime` ticks once per retired instruction.
+
+## Tiny kernel
+
+Silicon boots its own kernel, written from scratch for this machine. The
+kernel is RISC-V assembly written with the small assembler in
+`src/asm.rs`, so building it needs no cross toolchain.
+`kernel::image()` assembles it into a static ELF file that
+`Cpu::from_elf` loads like any other program.
+
+At its entry point (`0x1000`) the kernel clears its `.bss`, points `sp`
+at a 4 KiB stack, installs its trap handler in `mtvec`, sets up the UART
+and prints a boot banner. Then it runs a console over the serial port:
+typed bytes are echoed, backspace erases, and CR, LF or CRLF ends a line.
+
+| Command | What it does |
+| --- | --- |
+| `help` | Lists the commands |
+| `echo TEXT` | Prints `TEXT` |
+| `uptime` | Prints `mtime` from the CLINT |
+| `info` | Prints the trap vector, stack pointer and number of traps taken |
+| `trap` | Runs `ebreak` and comes back through the trap handler |
+| `fault` | Loads from unmapped memory and comes back through the trap handler |
+| `halt` | Stops the kernel |
+
+The trap handler saves the registers it touches, prints the cause, `mepc`
+and `mtval`, steps past the instruction that trapped and returns with
+`mret`, so the console keeps running. The kernel runs in machine mode,
+polls the UART and leaves interrupts off for now. Timer ticks and paging
+are the next backlog item.
+
+Boot it on the interpreter:
+
+```sh
+cargo run --example kernel
+printf 'help\nuptime\nhalt\n' | cargo run --example kernel
+```
+
+```text
+Silicon tiny kernel 0.1.0
+Type help for commands.
+> uptime
+uptime: 6371 ticks
+> trap
+trap: breakpoint (cause 3) at 0x15dc, tval 0x15dc
+back from trap
+> halt
+halted
+```
+
+On a terminal, keys go straight to the kernel and Ctrl-D leaves.
+`kernel::Machine` does the same from Rust: `send` types bytes, `run`
+steps until the kernel waits for input or halts, and `take_output` returns
+what it printed. `tests/kernel_console.rs` drives the console this way.
 
 ## Upstream RV64 tests
 

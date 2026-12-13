@@ -38,7 +38,7 @@ fn boots_from_the_elf_entry_and_prints_its_banner() {
     let stack_top = label(&machine, "stack_top");
     let sp = machine.cpu().reg(2);
     assert!(sp <= stack_top && sp > label(&machine, "stack"));
-    assert_eq!(machine.cpu().privilege(), Privilege::Machine);
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
     assert_eq!(machine.cpu().uart.dropped_tx(), 0);
 }
 
@@ -161,7 +161,7 @@ fn info_reports_the_trap_vector_stack_and_trap_count() {
     let output = type_in(&mut machine, "info\n");
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines[0], "info");
-    assert_eq!(lines[1], "mode: machine");
+    assert_eq!(lines[1], "mode: supervisor");
     assert_eq!(
         lines[2],
         format!("trap vector: {:#x}", label(&machine, "trap_vector"))
@@ -186,17 +186,17 @@ fn a_breakpoint_enters_the_trap_handler_and_returns_to_the_console() {
             "trap\ntrap: breakpoint (cause 3) at {ebreak:#x}, tval {ebreak:#x}\nback from trap\n> "
         )
     );
-    assert_eq!(machine.cpu().privilege(), Privilege::Machine);
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
 }
 
 #[test]
-fn a_load_from_unmapped_memory_is_reported_and_skipped() {
+fn a_load_from_an_unmapped_page_is_a_page_fault_that_is_skipped() {
     let mut machine = booted();
     let load = label(&machine, "cmd_fault") + 12;
     assert_eq!(
         type_in(&mut machine, "fault\n"),
         format!(
-            "fault\ntrap: load access fault (cause 5) at {load:#x}, tval 0x8000000\nback from fault\n> "
+            "fault\ntrap: load page fault (cause 13) at {load:#x}, tval 0x8000000\nback from fault\n> "
         )
     );
 }
@@ -224,4 +224,70 @@ fn halt_stops_the_kernel_for_good() {
     assert_eq!(machine.take_output(), "halt\nhalted\n");
     assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
     assert_eq!(machine.take_output(), "");
+}
+
+/// Walk the kernel's Sv39 tables in guest RAM the way the hart does and
+/// return the leaf PTE for a virtual address, if it has one.
+fn leaf(machine: &Machine, va: u64) -> Option<u64> {
+    let memory = &machine.cpu().memory;
+    let mut table = label(machine, "page_tables");
+    for level in (0..3).rev() {
+        let index = (va >> (12 + 9 * level)) & 511;
+        let bytes = memory.read(table + index * 8, 8).unwrap();
+        let pte = u64::from_le_bytes(bytes.try_into().unwrap());
+        if pte & 1 == 0 {
+            return None;
+        }
+        if pte & 0b1110 != 0 {
+            return Some(pte);
+        }
+        table = (pte >> 10) << 12;
+    }
+    None
+}
+
+const R: u64 = 1 << 1;
+const W: u64 = 1 << 2;
+const X: u64 = 1 << 3;
+
+#[test]
+fn the_console_runs_in_supervisor_mode_on_identity_mapped_pages() {
+    let machine = booted();
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
+    assert_eq!(leaf(&machine, 0), None);
+    assert_eq!(leaf(&machine, 0x0800_0000), None);
+    for (name, flags) in [
+        ("_start", R | X),
+        ("readline", R | X),
+        ("line", R | W),
+        ("stack_top", R | W),
+        ("page_tables", R | W),
+    ] {
+        let address = label(&machine, name);
+        let pte = leaf(&machine, address).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(pte & (R | W | X), flags, "{name}");
+        assert_eq!((pte >> 10) << 12, address & !0xfff, "{name}");
+    }
+    for device in [
+        silicon::clint::CLINT_BASE,
+        silicon::plic::PLIC_BASE,
+        silicon::uart::BASE_ADDRESS,
+    ] {
+        let pte = leaf(&machine, device).unwrap();
+        assert_eq!(pte & (R | W | X), R | W);
+        assert_eq!((pte >> 10) << 12, device);
+    }
+}
+
+#[test]
+fn page_faults_leave_the_page_tables_alone() {
+    let mut machine = booted();
+    let before = leaf(&machine, label(&machine, "line"));
+    type_in(
+        &mut machine,
+        "fault
+",
+    );
+    assert_eq!(leaf(&machine, label(&machine, "line")), before);
+    assert_eq!(leaf(&machine, 0x0800_0000), None);
 }

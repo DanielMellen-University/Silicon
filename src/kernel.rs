@@ -1,10 +1,11 @@
 //! Silicon's own tiny kernel and a host runner that boots it.
 //!
-//! The kernel is RV64IM machine-mode code built by the in-repo assembler
-//! ([`crate::asm`]), so it needs no RISC-V cross toolchain. At its entry it
-//! clears its `.bss`, sets up a stack and a trap vector, brings up the
-//! UART, prints a boot banner and runs a line-based console over the
-//! serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
+//! The kernel is RV64IM code built by the in-repo assembler
+//! ([`crate::asm`]), so it needs no RISC-V cross toolchain. It boots in
+//! machine mode: it clears its `.bss`, sets up a stack, brings up the UART,
+//! builds Sv39 page tables, delegates exceptions to a supervisor trap
+//! handler and drops to supervisor mode with paging on. There it prints a
+//! boot banner and runs a line-based console over the serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
 //! connects the UART to host byte queues.
 //!
 //! ```
@@ -24,7 +25,9 @@ use crate::{
     asm::{Assembler, Program, Reg, reg::*},
     clint::CLINT_BASE,
     cpu::Cpu,
-    elf, uart,
+    elf,
+    plic::{PLIC_BASE, PLIC_SIZE},
+    uart,
 };
 
 /// Address the kernel image loads and starts at.
@@ -43,8 +46,38 @@ const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
 const MCAUSE: u16 = 0x342;
 const MTVAL: u16 = 0x343;
-/// An address that is neither RAM nor a device, for the `fault` command.
+const MSTATUS: u16 = 0x300;
+const MEDELEG: u16 = 0x302;
+const STVEC: u16 = 0x105;
+const SEPC: u16 = 0x141;
+const SCAUSE: u16 = 0x142;
+const STVAL: u16 = 0x143;
+const SATP: u16 = 0x180;
+/// `mstatus.MPP` and its supervisor value.
+const MPP: i64 = 3 << 11;
+const MPP_SUPERVISOR: i64 = 1 << 11;
+/// Exceptions machine mode hands to the supervisor handler: every cause
+/// up to an environment call from U-mode, plus the three page faults.
+const DELEGATED: i64 = 0x1ff | 1 << 12 | 1 << 13 | 1 << 15;
+/// An address with no page table entry, for the `fault` command.
 const UNMAPPED: i64 = 0x0800_0000;
+
+/// Size of a base page, and of a leaf at each higher Sv39 level.
+pub const PAGE_SIZE: u64 = 1 << 12;
+const MEGAPAGE: u64 = 1 << 21;
+/// Pages reserved for page tables: the root and the tables under it.
+const PAGE_TABLES: u64 = 6;
+const SATP_SV39: i64 = 8;
+const PTE_V: i64 = 1 << 0;
+const PTE_R: i64 = 1 << 1;
+const PTE_W: i64 = 1 << 2;
+const PTE_X: i64 = 1 << 3;
+const PTE_A: i64 = 1 << 6;
+const PTE_D: i64 = 1 << 7;
+/// Kernel code and read-only data.
+const TEXT: i64 = PTE_V | PTE_R | PTE_X | PTE_A;
+/// Kernel `.bss`, free RAM and device registers.
+const DATA: i64 = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
 
 /// Registers the trap handler saves: every caller-saved register plus
 /// the two callee-saved ones it uses itself.
@@ -77,7 +110,7 @@ const HELP: &str = "commands:
   uptime      timer ticks since boot
   info        trap vector, stack and trap count
   trap        raise a breakpoint and recover
-  fault       load from unmapped memory and recover
+  fault       load from an unmapped page and recover
   halt        stop the kernel
 ";
 
@@ -114,7 +147,9 @@ fn pop(a: &mut Assembler, regs: &[Reg]) {
     a.addi(SP, SP, frame);
 }
 
-/// Entry: clear `.bss`, set the stack and trap vector, start the console.
+/// Machine-mode entry: clear `.bss`, set the stack and machine trap
+/// vector, build the page tables, delegate exceptions and drop to
+/// supervisor mode at `supervisor_main`.
 fn boot(a: &mut Assembler) {
     a.label("_start");
     a.la(T0, "bss_start");
@@ -126,9 +161,23 @@ fn boot(a: &mut Assembler) {
     a.j("clear_bss");
     a.label("bss_clear");
     a.la(SP, "stack_top");
-    a.la(T0, "trap_vector");
+    a.la(T0, "machine_trap");
     a.csrw(MTVEC, T0);
     a.call("uart_init");
+    a.call("vm_init");
+    a.li(T0, DELEGATED);
+    a.csrw(MEDELEG, T0);
+    a.la(T0, "trap_vector");
+    a.csrw(STVEC, T0);
+    a.li(T0, MPP);
+    a.csrc(MSTATUS, T0);
+    a.li(T0, MPP_SUPERVISOR);
+    a.csrs(MSTATUS, T0);
+    a.la(T0, "supervisor_main");
+    a.csrw(MEPC, T0);
+    a.mret();
+
+    a.label("supervisor_main");
     a.la_str(
         A0,
         &format!(
@@ -268,29 +317,49 @@ fn numbers(a: &mut Assembler) {
     a.ret();
 }
 
-/// Machine trap handler: count the trap, report it on the console, step
-/// past a synchronous exception, mask an unexpected interrupt, and return.
-fn traps(a: &mut Assembler) {
-    a.align(4);
-    a.label("trap_vector");
-    push(a, &TRAP_SAVED);
+/// CSRs and labels of one privilege level's trap handler.
+struct Handler {
+    name: &'static str,
+    banner: &'static str,
+    cause: u16,
+    epc: u16,
+    tval: u16,
+}
+
+const SUPERVISOR: Handler = Handler {
+    name: "trap_vector",
+    banner: "trap: ",
+    cause: SCAUSE,
+    epc: SEPC,
+    tval: STVAL,
+};
+
+const MACHINE: Handler = Handler {
+    name: "machine_trap",
+    banner: "machine trap: ",
+    cause: MCAUSE,
+    epc: MEPC,
+    tval: MTVAL,
+};
+
+/// Count a synchronous exception whose cause is in `s0`, report it on the
+/// console, step past it and jump to the handler's return path.
+fn report_exception(a: &mut Assembler, h: &Handler) {
+    let name = h.name;
     a.la(T0, "trap_count");
     a.ld(T1, 0, T0);
     a.addi(T1, T1, 1);
     a.sd(T1, 0, T0);
-    a.la_str(A0, "trap: ");
+    a.la_str(A0, h.banner);
     a.call("puts");
-    a.csrr(S0, MCAUSE);
-    a.bltz(S0, "trap_interrupt");
-
     a.li(T0, CAUSES.len() as i64);
     a.la_str(A0, "exception");
-    a.bgeu(S0, T0, "trap_named");
+    a.bgeu(S0, T0, &format!("{name}_named"));
     a.la(T1, "cause_names");
     a.slli(T2, S0, 3);
     a.add(T1, T1, T2);
     a.ld(A0, 0, T1);
-    a.label("trap_named");
+    a.label(&format!("{name}_named"));
     a.call("puts");
     a.la_str(A0, " (cause ");
     a.call("puts");
@@ -298,21 +367,48 @@ fn traps(a: &mut Assembler) {
     a.call("put_dec");
     a.la_str(A0, ") at ");
     a.call("puts");
-    a.csrr(A0, MEPC);
+    a.csrr(A0, h.epc);
     a.call("put_hex");
     a.la_str(A0, ", tval ");
     a.call("puts");
-    a.csrr(A0, MTVAL);
+    a.csrr(A0, h.tval);
     a.call("put_hex");
     a.li(A0, i64::from(b'\n'));
     a.call("putc");
-    a.csrr(T0, MEPC);
+    a.csrr(T0, h.epc);
     a.addi(T0, T0, 4);
-    a.csrw(MEPC, T0);
-    a.j("trap_return");
+    a.csrw(h.epc, T0);
+    a.j(&format!("{name}_return"));
+}
 
-    a.label("trap_interrupt");
-    a.la_str(A0, "interrupt ");
+/// Trap handlers. The supervisor handler gets every delegated exception:
+/// it reports it, steps past it and returns with `sret`. The machine
+/// handler reports anything else, masks an unexpected interrupt and
+/// returns with `mret`. Both run on the interrupted stack, which the
+/// identity map makes valid in either mode.
+fn traps(a: &mut Assembler) {
+    a.align(4);
+    a.label("trap_vector");
+    push(a, &TRAP_SAVED);
+    a.csrr(S0, SUPERVISOR.cause);
+    report_exception(a, &SUPERVISOR);
+    a.label("trap_vector_return");
+    pop(a, &TRAP_SAVED);
+    a.sret();
+
+    a.align(4);
+    a.label("machine_trap");
+    push(a, &TRAP_SAVED);
+    a.csrr(S0, MACHINE.cause);
+    a.bltz(S0, "machine_interrupt");
+    report_exception(a, &MACHINE);
+
+    a.label("machine_interrupt");
+    a.la(T0, "trap_count");
+    a.ld(T1, 0, T0);
+    a.addi(T1, T1, 1);
+    a.sd(T1, 0, T0);
+    a.la_str(A0, "machine trap: interrupt ");
     a.call("puts");
     a.slli(S1, S0, 1);
     a.srli(S1, S1, 1);
@@ -324,9 +420,131 @@ fn traps(a: &mut Assembler) {
     a.sll(T0, T0, S1);
     a.csrc(MIE, T0);
 
-    a.label("trap_return");
+    a.label("machine_trap_return");
     pop(a, &TRAP_SAVED);
     a.mret();
+}
+
+/// Sv39 setup, run in machine mode before paging is on.
+///
+/// `map_page(a0 = va, a1 = leaf pte, a2 = level)` walks from the root,
+/// taking zeroed tables from the `.bss` pool as it goes, and writes the
+/// leaf at `level` (0 for 4 KiB, 1 for 2 MiB).
+/// `map_range(a0 = va, a1 = pa, a2 = count, a3 = flags, a4 = level)` maps
+/// `count` leaves in a row. `vm_init` builds the kernel's map and writes
+/// `satp`.
+fn vm(a: &mut Assembler) {
+    a.label("map_page");
+    a.la(T0, "page_tables");
+    a.li(T1, 2);
+    a.label("map_level");
+    a.slli(T3, T1, 3);
+    a.add(T3, T3, T1);
+    a.addi(T3, T3, 12);
+    a.srl(T2, A0, T3);
+    a.andi(T2, T2, 511);
+    a.slli(T2, T2, 3);
+    a.add(T4, T0, T2);
+    a.bne(T1, A2, "map_descend");
+    a.sd(A1, 0, T4);
+    a.ret();
+    a.label("map_descend");
+    a.ld(T5, 0, T4);
+    a.andi(T6, T5, PTE_V);
+    a.bnez(T6, "map_next");
+    a.la(T6, "page_next");
+    a.ld(T5, 0, T6);
+    a.li(T2, PAGE_SIZE as i64);
+    a.add(T2, T5, T2);
+    a.sd(T2, 0, T6);
+    a.srli(T5, T5, 12);
+    a.slli(T5, T5, 10);
+    a.ori(T5, T5, PTE_V);
+    a.sd(T5, 0, T4);
+    a.label("map_next");
+    a.srli(T0, T5, 10);
+    a.slli(T0, T0, 12);
+    a.addi(T1, T1, -1);
+    a.j("map_level");
+
+    let saved = [RA, S0, S1, S2, S3, S4, S5];
+    a.label("map_range");
+    push(a, &saved);
+    a.mv(S0, A0);
+    a.mv(S1, A1);
+    a.mv(S2, A2);
+    a.mv(S3, A3);
+    a.mv(S4, A4);
+    a.slli(T0, S4, 3);
+    a.add(T0, T0, S4);
+    a.addi(T0, T0, 12);
+    a.li(S5, 1);
+    a.sll(S5, S5, T0);
+    a.label("map_range_next");
+    a.beqz(S2, "map_range_done");
+    a.mv(A0, S0);
+    a.srli(A1, S1, 12);
+    a.slli(A1, A1, 10);
+    a.or(A1, A1, S3);
+    a.mv(A2, S4);
+    a.call("map_page");
+    a.add(S0, S0, S5);
+    a.add(S1, S1, S5);
+    a.addi(S2, S2, -1);
+    a.j("map_range_next");
+    a.label("map_range_done");
+    pop(a, &saved);
+    a.ret();
+
+    let identity = |a: &mut Assembler, count: i64, flags: i64, level: i64| {
+        a.mv(A1, A0);
+        a.li(A2, count);
+        a.li(A3, flags);
+        a.li(A4, level);
+        a.call("map_range");
+    };
+    a.label("vm_init");
+    push(a, &[RA]);
+    a.la(T0, "page_tables");
+    a.li(T1, PAGE_SIZE as i64);
+    a.add(T0, T0, T1);
+    a.la(T1, "page_next");
+    a.sd(T0, 0, T1);
+    // Page 0 stays unmapped so a null pointer faults. Code and read-only
+    // data run up to the page-aligned start of .bss; the rest of RAM is
+    // read-write and never executable.
+    a.li(A0, BASE as i64);
+    a.la(A2, "bss_start");
+    a.sub(A2, A2, A0);
+    a.srli(A2, A2, 12);
+    a.mv(A1, A0);
+    a.li(A3, TEXT);
+    a.li(A4, 0);
+    a.call("map_range");
+    a.la(A0, "bss_start");
+    a.mv(A1, A0);
+    a.li(A2, RAM_SIZE as i64);
+    a.sub(A2, A2, A0);
+    a.srli(A2, A2, 12);
+    a.li(A3, DATA);
+    a.li(A4, 0);
+    a.call("map_range");
+    a.li(A0, CLINT_BASE as i64);
+    identity(a, 1, DATA, 1);
+    a.li(A0, PLIC_BASE as i64);
+    identity(a, (PLIC_SIZE / MEGAPAGE) as i64, DATA, 1);
+    // The UART and the virtio disk share one 2 MiB page.
+    a.li(A0, uart::BASE_ADDRESS as i64);
+    identity(a, 1, DATA, 1);
+    a.la(T0, "page_tables");
+    a.srli(T0, T0, 12);
+    a.li(T1, SATP_SV39);
+    a.slli(T1, T1, 60);
+    a.or(T0, T0, T1);
+    a.csrw(SATP, T0);
+    a.sfence_vma();
+    pop(a, &[RA]);
+    a.ret();
 }
 
 /// `readline(a0 = buffer, a1 = size) -> a0 = length` with echo,
@@ -469,9 +687,9 @@ fn commands(a: &mut Assembler) {
     a.label("cmd_info");
     push(a, &[RA, S0]);
     a.mv(S0, SP);
-    a.la_str(A0, "mode: machine\ntrap vector: ");
+    a.la_str(A0, "mode: supervisor\ntrap vector: ");
     a.call("puts");
-    a.csrr(A0, MTVEC);
+    a.csrr(A0, STVEC);
     a.call("put_hex");
     a.la_str(A0, "\nstack pointer: ");
     a.call("puts");
@@ -535,7 +753,9 @@ fn data(a: &mut Assembler) {
         a.asciz(name);
     }
 
-    a.bss("bss_start", 0, 16);
+    a.bss("bss_start", 0, PAGE_SIZE);
+    a.bss("page_tables", PAGE_TABLES * PAGE_SIZE, PAGE_SIZE);
+    a.bss("page_next", 8, 8);
     a.bss("trap_count", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
@@ -550,6 +770,7 @@ pub fn program() -> Program {
     boot(&mut a);
     uart_driver(&mut a);
     numbers(&mut a);
+    vm(&mut a);
     traps(&mut a);
     readline(&mut a);
     commands(&mut a);
@@ -666,6 +887,25 @@ mod tests {
         assert_eq!(stack_top - program.label("stack").unwrap(), STACK_SIZE);
         assert!(program.end() <= RAM_SIZE as u64);
         assert_eq!(program.label("trap_vector").unwrap() % 4, 0);
+        assert_eq!(program.label("machine_trap").unwrap() % 4, 0);
+        assert_eq!(program.label("bss_start").unwrap() % PAGE_SIZE, 0);
+        assert_eq!(program.label("page_tables").unwrap() % PAGE_SIZE, 0);
+    }
+
+    #[test]
+    fn device_windows_fit_the_megapages_the_kernel_maps() {
+        use crate::{clint::CLINT_SIZE, virtio_blk};
+        let page = |address: u64| address / MEGAPAGE;
+        assert_eq!(page(CLINT_BASE), page(CLINT_BASE + CLINT_SIZE - 1));
+        assert_eq!(PLIC_BASE % MEGAPAGE, 0);
+        assert_eq!(PLIC_SIZE % MEGAPAGE, 0);
+        let uart = page(uart::BASE_ADDRESS);
+        assert_eq!(uart * MEGAPAGE, uart::BASE_ADDRESS);
+        assert_eq!(
+            page(virtio_blk::MMIO_BASE + virtio_blk::MMIO_SIZE - 1),
+            uart
+        );
+        assert!((UNMAPPED as u64) < PLIC_BASE && page(UNMAPPED as u64) != page(CLINT_BASE));
     }
 
     #[test]

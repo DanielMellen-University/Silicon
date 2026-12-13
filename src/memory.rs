@@ -14,6 +14,15 @@ impl Memory {
         Self(vec![0; size])
     }
 
+    /// Size of RAM in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn read(&self, address: u64, size: usize) -> Result<&[u8], MemoryError> {
         Ok(&self.0[self.range(address, size)?])
     }

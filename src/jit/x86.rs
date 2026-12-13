@@ -1,9 +1,10 @@
 //! A small x86-64 machine code emitter.
 //!
 //! It covers the baseline integer instructions the JIT needs: moves,
-//! ALU operations, shifts, multiplies, compares, conditional moves and
-//! forward jumps. Memory operands are always a base register plus a
-//! displacement.
+//! ALU operations, shifts, multiplies, compares, conditional moves,
+//! forward jumps, calls and the stack moves around them. Memory operands
+//! are a base register plus a displacement, or a base plus an index
+//! register for guest RAM accesses.
 
 /// A general purpose x86-64 register, numbered as the hardware encodes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +99,8 @@ pub enum Cond {
     AboveEqual = 0x3,
     Equal = 0x4,
     NotEqual = 0x5,
+    BelowEqual = 0x6,
+    Above = 0x7,
     Less = 0xc,
     GreaterEqual = 0xd,
 }
@@ -298,6 +301,81 @@ impl Emitter {
         self.code[jump.0 - 4..jump.0].copy_from_slice(&offset.to_le_bytes());
     }
 
+    /// REX prefix for a `reg` field and a `[base + index]` operand. A
+    /// byte `reg` of rsp, rbp, rsi or rdi needs the prefix even when empty.
+    fn rex_indexed(&mut self, wide: bool, reg: Reg, base: Reg, index: Reg, byte_reg: bool) {
+        let rex =
+            0x40 | (u8::from(wide) << 3) | (reg.high() << 2) | (index.high() << 1) | base.high();
+        if rex != 0x40 || (byte_reg && (4..8).contains(&(reg as u8))) {
+            self.byte(rex);
+        }
+    }
+
+    /// ModRM and SIB for `[base + index]`. A base of rbp or r13 would
+    /// mean a bare displacement, and rsp cannot be an index.
+    fn modrm_indexed(&mut self, reg: Reg, base: Reg, index: Reg) {
+        assert!(base.low() != 5 && index != Reg::Rsp, "unencodable operand");
+        self.byte((reg.low() << 3) | 4);
+        self.byte((index.low() << 3) | base.low());
+    }
+
+    /// Load `size` bytes from `[base + index]` into `dst`, zero- or
+    /// sign-extended to 64 bits.
+    pub fn load_indexed(&mut self, dst: Reg, base: Reg, index: Reg, size: u8, signed: bool) {
+        let (wide, opcode): (bool, &[u8]) = match (size, signed) {
+            (1, false) => (false, &[0x0f, 0xb6]),
+            (1, true) => (true, &[0x0f, 0xbe]),
+            (2, false) => (false, &[0x0f, 0xb7]),
+            (2, true) => (true, &[0x0f, 0xbf]),
+            (4, false) => (false, &[0x8b]),
+            (4, true) => (true, &[0x63]),
+            (8, _) => (true, &[0x8b]),
+            _ => panic!("no {size} byte load"),
+        };
+        self.rex_indexed(wide, dst, base, index, false);
+        self.bytes(opcode);
+        self.modrm_indexed(dst, base, index);
+    }
+
+    /// Store the low `size` bytes of `src` to `[base + index]`.
+    pub fn store_indexed(&mut self, base: Reg, index: Reg, src: Reg, size: u8) {
+        assert!(matches!(size, 1 | 2 | 4 | 8), "no {size} byte store");
+        if size == 2 {
+            self.byte(0x66);
+        }
+        self.rex_indexed(size == 8, src, base, index, size == 1);
+        self.byte(if size == 1 { 0x88 } else { 0x89 });
+        self.modrm_indexed(src, base, index);
+    }
+
+    pub fn push(&mut self, reg: Reg) {
+        if reg.high() != 0 {
+            self.byte(0x41);
+        }
+        self.byte(0x50 + reg.low());
+    }
+
+    pub fn pop(&mut self, reg: Reg) {
+        if reg.high() != 0 {
+            self.byte(0x41);
+        }
+        self.byte(0x58 + reg.low());
+    }
+
+    /// `call target`, an absolute call through a register.
+    pub fn call(&mut self, target: Reg) {
+        self.rex(false, Reg::Rax, target, false);
+        self.byte(0xff);
+        self.modrm_reg(2, target);
+    }
+
+    /// `jmp rel32` to a target bound later.
+    pub fn jump(&mut self) -> Jump {
+        self.byte(0xe9);
+        self.bytes(&[0; 4]);
+        Jump(self.code.len())
+    }
+
     pub fn ret(&mut self) {
         self.byte(0xc3);
     }
@@ -407,5 +485,71 @@ mod tests {
             e.ret();
         });
         assert_eq!(code, [0x0f, 0x85, 1, 0, 0, 0, 0xc3, 0xc3]);
+    }
+
+    #[test]
+    fn indexed_ram_accesses_extend_and_narrow() {
+        type Case = (fn(&mut Emitter), &'static [u8]);
+        let cases: [Case; 9] = [
+            (
+                |e| e.load_indexed(Reg::Rdx, Reg::Rcx, Reg::Rax, 1, false),
+                &[0x0f, 0xb6, 0x14, 0x01],
+            ),
+            (
+                |e| e.load_indexed(Reg::Rdx, Reg::Rcx, Reg::Rax, 1, true),
+                &[0x48, 0x0f, 0xbe, 0x14, 0x01],
+            ),
+            (
+                |e| e.load_indexed(Reg::Rdx, Reg::Rcx, Reg::Rax, 2, true),
+                &[0x48, 0x0f, 0xbf, 0x14, 0x01],
+            ),
+            (
+                |e| e.load_indexed(Reg::Rdx, Reg::Rcx, Reg::Rax, 4, false),
+                &[0x8b, 0x14, 0x01],
+            ),
+            (
+                |e| e.load_indexed(Reg::Rdx, Reg::Rcx, Reg::Rax, 4, true),
+                &[0x48, 0x63, 0x14, 0x01],
+            ),
+            (
+                |e| e.load_indexed(Reg::R9, Reg::R8, Reg::R10, 8, false),
+                &[0x4f, 0x8b, 0x0c, 0x10],
+            ),
+            (
+                |e| e.store_indexed(Reg::R8, Reg::Rax, Reg::Rdx, 1),
+                &[0x41, 0x88, 0x14, 0x00],
+            ),
+            (
+                |e| e.store_indexed(Reg::R8, Reg::Rax, Reg::Rdx, 2),
+                &[0x66, 0x41, 0x89, 0x14, 0x00],
+            ),
+            (
+                |e| e.store_indexed(Reg::Rcx, Reg::Rax, Reg::Rsi, 1),
+                &[0x40, 0x88, 0x34, 0x01],
+            ),
+        ];
+        for (build, expected) in cases {
+            assert_eq!(encode(build), expected);
+        }
+    }
+
+    #[test]
+    fn stack_calls_and_unconditional_jumps() {
+        assert_eq!(
+            encode(|e| {
+                e.push(Reg::Rdi);
+                e.push(Reg::R12);
+                e.call(Reg::Rax);
+                e.pop(Reg::R12);
+                e.pop(Reg::Rsi);
+            }),
+            [0x57, 0x41, 0x54, 0xff, 0xd0, 0x41, 0x5c, 0x5e]
+        );
+        let code = encode(|e| {
+            let jump = e.jump();
+            e.ret();
+            e.bind(jump);
+        });
+        assert_eq!(code, [0xe9, 1, 0, 0, 0, 0xc3]);
     }
 }

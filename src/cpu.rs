@@ -81,6 +81,18 @@ pub struct Cpu {
     pub plic: Plic,
     pub uart: Uart,
     pub disk: Option<VirtioBlk>,
+    /// Set when an instruction may have changed which code a guest PC
+    /// runs: `fence.i`, `sfence.vma` or a `satp` access.
+    code_fence: bool,
+}
+
+/// Why [`Cpu::ram_access`] left an access to the interpreter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RamMiss {
+    Misaligned,
+    /// A page fault, or an address outside RAM.
+    Fault,
+    Device,
 }
 
 impl Cpu {
@@ -96,6 +108,7 @@ impl Cpu {
             plic: Plic::new(),
             uart: Uart::new(),
             disk: None,
+            code_fence: false,
         }
     }
 
@@ -191,6 +204,94 @@ impl Cpu {
     pub(crate) fn finish_block(&mut self, pc: u64, retired: u64) {
         self.pc = pc;
         self.clint.tick(retired);
+    }
+
+    /// Whether a `fence.i`, `sfence.vma` or `satp` access ran since the
+    /// last call.
+    pub(crate) fn take_code_fence(&mut self) -> bool {
+        std::mem::take(&mut self.code_fence)
+    }
+
+    /// Data accesses of up to 8 bytes that start below this address go
+    /// straight to RAM untranslated. It is 0 while data goes through Sv39.
+    pub(crate) fn direct_ram_limit(&self) -> u64 {
+        let bare = [Access::Load, Access::Store]
+            .iter()
+            .all(|&access| self.csrs.translation(self.mode, access).is_bare());
+        if !bare {
+            return 0;
+        }
+        let mut end = self.memory.len() as u64;
+        for base in [CLINT_BASE, PLIC_BASE, uart::BASE_ADDRESS] {
+            end = end.min(base);
+        }
+        if self.disk.is_some() {
+            end = end.min(virtio_blk::MMIO_BASE);
+        }
+        end.saturating_sub(7)
+    }
+
+    /// Whether instruction fetch is untranslated.
+    pub(crate) fn fetch_is_bare(&self) -> bool {
+        self.csrs.translation(self.mode, Access::Fetch).is_bare()
+    }
+
+    /// Physical address the PC would fetch from, without touching RAM.
+    pub(crate) fn fetch_physical(&self, pc: u64) -> Option<u64> {
+        self.csrs
+            .translation(self.mode, Access::Fetch)
+            .peek(&self.memory, pc, Access::Fetch)
+    }
+
+    fn is_device(&mut self, physical: u64) -> bool {
+        (CLINT_BASE..CLINT_BASE + CLINT_SIZE).contains(&physical)
+            || (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&physical)
+            || Uart::contains(physical)
+            || self.disk_window(physical).is_some()
+    }
+
+    /// An aligned load, or a store of `store`, that hits RAM, with the
+    /// same translation and RAM effects as the interpreter. Returns the
+    /// raw value read (or 0 for a store) and the physical address.
+    /// Anything else is left untouched for the interpreter to redo.
+    pub(crate) fn ram_access(
+        &mut self,
+        address: u64,
+        size: usize,
+        store: Option<u64>,
+    ) -> Result<(u64, u64), RamMiss> {
+        if address & (size as u64 - 1) != 0 {
+            return Err(RamMiss::Misaligned);
+        }
+        let access = if store.is_some() {
+            Access::Store
+        } else {
+            Access::Load
+        };
+        let physical = self
+            .translate(address, size, access)
+            .map_err(|_| RamMiss::Fault)?;
+        if self.is_device(physical) {
+            return Err(RamMiss::Device);
+        }
+        let value = match store {
+            Some(value) => {
+                self.memory
+                    .write(physical, &value.to_le_bytes()[..size])
+                    .map_err(|_| RamMiss::Fault)?;
+                0
+            }
+            None => {
+                let mut bytes = [0; 8];
+                bytes[..size].copy_from_slice(
+                    self.memory
+                        .read(physical, size)
+                        .map_err(|_| RamMiss::Fault)?,
+                );
+                u64::from_le_bytes(bytes)
+            }
+        };
+        Ok((value, physical))
     }
 
     /// Mirror device interrupt lines into the PLIC, and CLINT and PLIC
@@ -480,7 +581,10 @@ impl Cpu {
                 None
             }
             // Memory is synchronous, and each fetch reads RAM directly.
-            0x0f if f3 <= 1 => None,
+            0x0f if f3 <= 1 => {
+                self.code_fence |= f3 == 1;
+                None
+            }
             0x73 if instruction == 0x0000_0073 => return Err(Trap::EnvironmentCall),
             0x73 if instruction == 0x0010_0073 => return Err(Trap::Breakpoint),
             0x73 if instruction == 0x3020_0073 => {
@@ -507,13 +611,17 @@ impl Cpu {
                 if !self.csrs.sfence_allowed(self.mode) {
                     return Err(Trap::IllegalInstruction(instruction));
                 }
+                self.code_fence = true;
                 None
             }
-            0x73 if matches!(f3, 1..=3 | 5..=7) => Some(
-                self.csrs
+            0x73 if matches!(f3, 1..=3 | 5..=7) => {
+                let value = self
+                    .csrs
                     .instruction(self.mode, instruction, x)
-                    .ok_or(Trap::IllegalInstruction(instruction))?,
-            ),
+                    .ok_or(Trap::IllegalInstruction(instruction))?;
+                self.code_fence |= instruction >> 20 == 0x180;
+                Some(value)
+            }
             _ => return Err(Trap::IllegalInstruction(instruction)),
         };
         check_pc(next)?;

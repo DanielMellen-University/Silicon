@@ -97,6 +97,12 @@ impl Translation {
         Ok(leaf.physical)
     }
 
+    /// Whether addresses pass through unchanged: machine mode, or `satp`
+    /// with paging off.
+    pub(super) fn is_bare(self) -> bool {
+        self.mode == Privilege::Machine || self.satp >> 60 != SATP_SV39
+    }
+
     /// Like [`Self::translate`] but never changes RAM, for looking at the
     /// instruction that trapped.
     pub(super) fn peek(self, memory: &Memory, address: u64, access: Access) -> Option<u64> {
@@ -108,7 +114,7 @@ impl Translation {
 
     /// Walk levels 2, 1 and 0. `None` means translation is off.
     fn walk(&self, memory: &Memory, address: u64, access: Access) -> Result<Option<Leaf>, Fault> {
-        if self.mode == Privilege::Machine || self.satp >> 60 != SATP_SV39 {
+        if self.is_bare() {
             return Ok(None);
         }
         // Bits 63:39 must all copy bit 38.

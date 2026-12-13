@@ -21,9 +21,9 @@ unsafe extern "C" {
 }
 
 /// Native entry of a block: `regs` points at the 32 guest registers and
-/// the block writes the next guest PC through `next_pc`. It returns how
-/// many guest instructions retired.
-pub type BlockFn = unsafe extern "sysv64" fn(regs: *mut u64, next_pc: *mut u64) -> u64;
+/// `ctx` at the run's context, whose first word receives the next guest
+/// PC. It returns how many guest instructions retired.
+pub type BlockFn = unsafe extern "sysv64" fn(regs: *mut u64, ctx: *mut u64) -> u64;
 
 /// Read-only, executable copy of some machine code, unmapped on drop.
 #[derive(Debug)]

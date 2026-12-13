@@ -89,6 +89,43 @@ pub fn load_elf(bytes: &[u8], memory_size: usize) -> Result<(Memory, u64), ElfEr
     Ok((ram, entry))
 }
 
+/// File offset of the loadable segment, one page in.
+const SEGMENT_OFFSET: u64 = 0x1000;
+
+/// Build a static little-endian RV64 executable that [`load_elf`] accepts.
+///
+/// The file holds one read, write and execute `PT_LOAD` segment: `image`
+/// loads at `base` and is followed by `bss_size` zero bytes.
+pub fn executable(base: u64, entry: u64, image: &[u8], bss_size: u64) -> Vec<u8> {
+    let offset = SEGMENT_OFFSET + base % SEGMENT_OFFSET;
+    let mut bytes = vec![0; offset as usize];
+    bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    bytes[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+    bytes[18..20].copy_from_slice(&243_u16.to_le_bytes()); // EM_RISCV
+    bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[24..32].copy_from_slice(&entry.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+    let size = image.len() as u64;
+    let header = &mut bytes[64..120];
+    header[..4].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+    header[4..8].copy_from_slice(&7_u32.to_le_bytes()); // R W X
+    for (at, value) in [
+        (8, offset),
+        (16, base),
+        (24, base),
+        (32, size),
+        (40, size + bss_size),
+        (48, SEGMENT_OFFSET),
+    ] {
+        header[at..at + 8].copy_from_slice(&u64::to_le_bytes(value));
+    }
+    bytes.extend_from_slice(image);
+    bytes
+}
+
 fn le16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
 }
@@ -124,6 +161,22 @@ pub(crate) mod tests {
         bytes[104..112].copy_from_slice(&((words.len() as u64) * 4 + 8).to_le_bytes());
         bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
         bytes
+    }
+
+    #[test]
+    fn written_executables_load_back_with_their_bss_zeroed() {
+        for base in [0, 0x1000, 0x2344] {
+            let image = [0x13, 0, 0, 0, 0x73, 0, 0x10, 0];
+            let bytes = executable(base, base + 4, &image, 16);
+            let (ram, entry) = load_elf(&bytes, 0x4000).unwrap();
+            assert_eq!(entry, base + 4);
+            assert_eq!(ram.read(base, 8).unwrap(), &image);
+            assert_eq!(ram.read(base + 8, 16).unwrap(), &[0; 16]);
+        }
+        assert_eq!(
+            load_elf(&executable(0, 8, &[0; 8], 0), 64).unwrap_err(),
+            ElfError::InvalidEntry
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! through the UART, the way a person at a serial terminal would.
 
 use silicon::cpu::Privilege;
-use silicon::kernel::{BASE, LINE_MAX, Machine, STEP_BUDGET, Stop};
+use silicon::kernel::{ALIAS, BASE, LINE_MAX, Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -38,7 +38,7 @@ fn boots_from_the_elf_entry_and_prints_its_banner() {
     let stack_top = label(&machine, "stack_top");
     let sp = machine.cpu().reg(2);
     assert!(sp <= stack_top && sp > label(&machine, "stack"));
-    assert_eq!(machine.cpu().privilege(), Privilege::Machine);
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
     assert_eq!(machine.cpu().uart.dropped_tx(), 0);
 }
 
@@ -51,9 +51,13 @@ fn help_lists_every_command() {
         "help",
         "echo TEXT",
         "uptime",
+        "ticks",
+        "sleep N",
         "info",
         "trap",
         "fault",
+        "vm",
+        "protect",
         "halt",
     ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");
@@ -161,7 +165,7 @@ fn info_reports_the_trap_vector_stack_and_trap_count() {
     let output = type_in(&mut machine, "info\n");
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines[0], "info");
-    assert_eq!(lines[1], "mode: machine");
+    assert_eq!(lines[1], "mode: supervisor");
     assert_eq!(
         lines[2],
         format!("trap vector: {:#x}", label(&machine, "trap_vector"))
@@ -186,17 +190,17 @@ fn a_breakpoint_enters_the_trap_handler_and_returns_to_the_console() {
             "trap\ntrap: breakpoint (cause 3) at {ebreak:#x}, tval {ebreak:#x}\nback from trap\n> "
         )
     );
-    assert_eq!(machine.cpu().privilege(), Privilege::Machine);
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
 }
 
 #[test]
-fn a_load_from_unmapped_memory_is_reported_and_skipped() {
+fn a_load_from_an_unmapped_page_is_a_page_fault_that_is_skipped() {
     let mut machine = booted();
     let load = label(&machine, "cmd_fault") + 12;
     assert_eq!(
         type_in(&mut machine, "fault\n"),
         format!(
-            "fault\ntrap: load access fault (cause 5) at {load:#x}, tval 0x8000000\nback from fault\n> "
+            "fault\ntrap: load page fault (cause 13) at {load:#x}, tval 0x8000000\nback from fault\n> "
         )
     );
 }
@@ -208,6 +212,7 @@ fn the_console_keeps_working_after_traps() {
     for _ in 0..3 {
         type_in(&mut machine, "trap\n");
         type_in(&mut machine, "fault\n");
+        type_in(&mut machine, "protect\n");
     }
     assert_eq!(machine.cpu().reg(2), sp);
     assert_eq!(
@@ -224,4 +229,186 @@ fn halt_stops_the_kernel_for_good() {
     assert_eq!(machine.take_output(), "halt\nhalted\n");
     assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
     assert_eq!(machine.take_output(), "");
+}
+
+/// Walk the kernel's Sv39 tables in guest RAM the way the hart does and
+/// return the leaf PTE for a virtual address, if it has one.
+fn leaf(machine: &Machine, va: u64) -> Option<u64> {
+    let memory = &machine.cpu().memory;
+    let mut table = label(machine, "page_tables");
+    for level in (0..3).rev() {
+        let index = (va >> (12 + 9 * level)) & 511;
+        let bytes = memory.read(table + index * 8, 8).unwrap();
+        let pte = u64::from_le_bytes(bytes.try_into().unwrap());
+        if pte & 1 == 0 {
+            return None;
+        }
+        if pte & 0b1110 != 0 {
+            return Some(pte);
+        }
+        table = (pte >> 10) << 12;
+    }
+    None
+}
+
+const R: u64 = 1 << 1;
+const W: u64 = 1 << 2;
+const X: u64 = 1 << 3;
+
+#[test]
+fn the_console_runs_in_supervisor_mode_on_identity_mapped_pages() {
+    let machine = booted();
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
+    assert_eq!(leaf(&machine, 0), None);
+    assert_eq!(leaf(&machine, 0x0800_0000), None);
+    for (name, flags) in [
+        ("_start", R | X),
+        ("readline", R | X),
+        ("line", R | W),
+        ("stack_top", R | W),
+        ("page_tables", R | W),
+    ] {
+        let address = label(&machine, name);
+        let pte = leaf(&machine, address).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(pte & (R | W | X), flags, "{name}");
+        assert_eq!((pte >> 10) << 12, address & !0xfff, "{name}");
+    }
+    for device in [
+        silicon::clint::CLINT_BASE,
+        silicon::plic::PLIC_BASE,
+        silicon::uart::BASE_ADDRESS,
+    ] {
+        let pte = leaf(&machine, device).unwrap();
+        assert_eq!(pte & (R | W | X), R | W);
+        assert_eq!((pte >> 10) << 12, device);
+    }
+}
+
+#[test]
+fn page_faults_leave_the_page_tables_alone() {
+    let mut machine = booted();
+    let before = leaf(&machine, label(&machine, "line"));
+    type_in(
+        &mut machine,
+        "fault
+",
+    );
+    assert_eq!(leaf(&machine, label(&machine, "line")), before);
+    assert_eq!(leaf(&machine, 0x0800_0000), None);
+}
+
+fn ticks(machine: &mut Machine) -> u64 {
+    let output = type_in(machine, "ticks\n");
+    let ticks = output
+        .strip_prefix("ticks\ntimer ticks: ")
+        .and_then(|rest| rest.strip_suffix("\n> "))
+        .unwrap_or_else(|| panic!("{output:?}"));
+    ticks.parse().unwrap()
+}
+
+#[test]
+fn the_kernel_counts_timer_ticks_with_paging_on() {
+    let mut machine = booted();
+    let start = ticks(&mut machine);
+    assert!(start <= machine.ticks());
+    assert_eq!(
+        type_in(&mut machine, "sleep 5\n"),
+        "sleep 5\nslept 5 ticks\n> "
+    );
+    let after = ticks(&mut machine);
+    assert!((start + 5..=start + 6).contains(&after), "{start} {after}");
+    assert_eq!(after, machine.ticks());
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
+    assert!(leaf(&machine, label(&machine, "ticks")).is_some());
+    let clint = &machine.cpu().clint;
+    assert!(clint.mtimecmp() > clint.mtime());
+}
+
+#[test]
+fn ticks_follow_mtime_at_the_timer_interval() {
+    let mut machine = booted();
+    let (ticks, mtime) = (machine.ticks(), machine.cpu().clint.mtime());
+    type_in(
+        &mut machine,
+        "sleep 40
+",
+    );
+    let ticks = machine.ticks() - ticks;
+    let elapsed = machine.cpu().clint.mtime() - mtime;
+    assert!(ticks >= 40);
+    assert!(elapsed >= (ticks - 1) * TIMER_INTERVAL);
+    // Each tick also pays for one handler run on top of the interval.
+    assert!(elapsed <= (ticks + 1) * (TIMER_INTERVAL + 200));
+}
+
+#[test]
+fn sleep_defaults_to_one_tick_and_timer_ticks_are_not_traps() {
+    let mut machine = booted();
+    let start = machine.ticks();
+    assert_eq!(type_in(&mut machine, "sleep\n"), "sleep\nslept 1 ticks\n> ");
+    assert!(machine.ticks() > start);
+    let output = type_in(&mut machine, "sleep 3\n");
+    assert!(!output.contains("trap"), "{output:?}");
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 0\n"));
+}
+
+#[test]
+fn the_console_stays_responsive_between_ticks() {
+    let mut machine = booted();
+    for round in 0..5 {
+        type_in(&mut machine, "sleep 2\n");
+        assert_eq!(
+            type_in(&mut machine, &format!("echo round {round}\n")),
+            format!("echo round {round}\nround {round}\n> ")
+        );
+    }
+    assert!(machine.ticks() >= 10);
+    assert_eq!(machine.cpu().uart.dropped_tx(), 0);
+}
+
+fn test_page(machine: &Machine) -> u64 {
+    let bytes = machine
+        .cpu()
+        .memory
+        .read(label(machine, "test_page"), 8)
+        .unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+#[test]
+fn vm_reads_the_test_page_back_through_its_read_only_alias() {
+    let mut machine = booted();
+    let page = label(&machine, "test_page");
+    let pte = leaf(&machine, ALIAS).unwrap();
+    assert_eq!(pte & (R | W | X), R);
+    assert_eq!((pte >> 10) << 12, page);
+    let satp = 8 << 60 | label(&machine, "page_tables") >> 12;
+    for count in 1..=2 {
+        assert_eq!(
+            type_in(&mut machine, "vm\n"),
+            format!(
+                "vm\npaging: sv39\nsatp: {satp:#x}\nalias: {ALIAS:#x} -> {page:#x} read-only\n\
+                 wrote {count} at {page:#x}, read {count} at {ALIAS:#x}\n> "
+            )
+        );
+        assert_eq!(test_page(&machine), count);
+    }
+}
+
+#[test]
+fn a_store_to_the_read_only_alias_is_a_store_page_fault() {
+    let mut machine = booted();
+    type_in(&mut machine, "vm\n");
+    let store = label(&machine, "cmd_protect") + 16;
+    let word = machine.cpu().memory.read(store, 4).unwrap();
+    assert_eq!(word[0] & 0x7f, 0x23);
+    assert_eq!(
+        type_in(&mut machine, "protect\n"),
+        format!(
+            "protect\ntrap: store page fault (cause 15) at {store:#x}, tval {ALIAS:#x}\nback from protect\n> "
+        )
+    );
+    assert_eq!(test_page(&machine), 1);
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 1\n"));
+    assert_eq!(type_in(&mut machine, "echo ok\n"), "echo ok\nok\n> ");
 }

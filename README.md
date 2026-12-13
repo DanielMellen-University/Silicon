@@ -86,42 +86,69 @@ kernel is RISC-V assembly written with the small assembler in
 `kernel::image()` assembles it into a static ELF file that
 `Cpu::from_elf` loads like any other program.
 
-At its entry point (`0x1000`) the kernel clears its `.bss`, points `sp`
-at a 4 KiB stack, installs its trap handler in `mtvec`, sets up the UART
-and prints a boot banner. Then it runs a console over the serial port:
-typed bytes are echoed, backspace erases, and CR, LF or CRLF ends a line.
+At its entry point (`0x1000`) the kernel runs in machine mode. It clears
+its `.bss`, points `sp` at a 4 KiB stack, installs a machine trap handler
+in `mtvec` and sets up the UART. Then it builds Sv39 page tables:
+
+| Virtual range | Maps to | Permissions |
+| --- | --- | --- |
+| Page 0 | nothing, so a null pointer faults | none |
+| Kernel code and read-only data | same address, 4 KiB pages | read, execute |
+| Kernel `.bss` and the rest of RAM | same address, 4 KiB pages | read, write |
+| CLINT, PLIC, UART and virtio disk | same address, 2 MiB pages | read, write |
+| `0x2000000000` | the kernel's test page | read only |
+
+It writes `satp`, hands every exception up to a U-mode `ecall` plus the
+three page faults to a supervisor handler through `medeleg`, arms the CLINT
+timer and drops to supervisor mode with `mret`. From there on the console
+and both trap handlers run with paging on.
+
+The console runs over the serial port: typed bytes are echoed, backspace
+erases, and CR, LF or CRLF ends a line.
 
 | Command | What it does |
 | --- | --- |
 | `help` | Lists the commands |
 | `echo TEXT` | Prints `TEXT` |
 | `uptime` | Prints `mtime` from the CLINT |
-| `info` | Prints the trap vector, stack pointer and number of traps taken |
+| `ticks` | Prints how many timer interrupts the kernel has counted |
+| `sleep N` | Waits for N more timer interrupts (default 1) |
+| `info` | Prints the mode, trap vector, stack pointer and number of traps taken |
 | `trap` | Runs `ebreak` and comes back through the trap handler |
-| `fault` | Loads from unmapped memory and comes back through the trap handler |
+| `fault` | Loads from an unmapped page and comes back through the trap handler |
+| `vm` | Prints `satp`, then writes the test page and reads it back through its alias |
+| `protect` | Stores to the read-only alias and comes back through the trap handler |
 | `halt` | Stops the kernel |
 
-The trap handler saves the registers it touches, prints the cause, `mepc`
-and `mtval`, steps past the instruction that trapped and returns with
-`mret`, so the console keeps running. The kernel runs in machine mode,
-polls the UART and leaves interrupts off for now. Timer ticks and paging
-are the next backlog item.
+The supervisor trap handler saves the registers it touches, prints the
+cause, `sepc` and `stval`, steps past the instruction that trapped and
+returns with `sret`, so the console keeps running. Timer interrupts go to
+the machine handler, which bumps the tick count, sets `mtimecmp` to
+`mtime` plus `kernel::TIMER_INTERVAL` (5000 instructions) and returns with
+`mret`. They are not counted as traps. The UART is still polled.
 
 Boot it on the interpreter:
 
 ```sh
 cargo run --example kernel
-printf 'help\nuptime\nhalt\n' | cargo run --example kernel
+printf 'sleep 3\nticks\nvm\nprotect\nhalt\n' | cargo run --example kernel
 ```
 
 ```text
 Silicon tiny kernel 0.1.0
 Type help for commands.
-> uptime
-uptime: 6371 ticks
-> trap
-trap: breakpoint (cause 3) at 0x15dc, tval 0x15dc
-back from trap
+> sleep 3
+slept 3 ticks
+> ticks
+timer ticks: 3
+> vm
+paging: sv39
+satp: 0x8000000000000003
+alias: 0x2000000000 -> 0xa000 read-only
+wrote 1 at 0xa000, read 1 at 0x2000000000
+> protect
+trap: store page fault (cause 15) at 0x1c10, tval 0x2000000000
+back from protect
 > halt
 halted
 ```

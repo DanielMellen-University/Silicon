@@ -539,6 +539,12 @@ impl Assembler {
         self.word(0x1020_0073);
     }
 
+    /// `sfence.vma zero, zero`: order page table writes before later
+    /// translations.
+    pub fn sfence_vma(&mut self) {
+        self.word(0x1200_0073);
+    }
+
     pub fn nop(&mut self) {
         self.addi(ZERO, ZERO, 0);
     }
@@ -748,6 +754,8 @@ mod tests {
             a.srai(Reg::x(1), Reg::x(1), 63);
             a.ecall();
             a.mret();
+            a.sret();
+            a.sfence_vma();
         });
         assert_eq!(
             got,
@@ -765,6 +773,8 @@ mod tests {
                 0x43f0_d093,
                 0x0000_0073,
                 0x3020_0073,
+                0x1020_0073,
+                0x1200_0073,
             ]
         );
     }

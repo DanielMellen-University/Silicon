@@ -47,7 +47,7 @@ fn help_lists_every_command() {
     let mut machine = booted();
     let output = type_in(&mut machine, "help\n");
     assert!(output.starts_with("help\ncommands:\n"));
-    for command in ["help", "echo TEXT", "halt"] {
+    for command in ["help", "echo TEXT", "trap", "fault", "halt"] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");
     }
     assert!(output.ends_with("\n> "));
@@ -126,6 +126,46 @@ fn input_can_arrive_in_pieces() {
     assert_eq!(type_in(&mut machine, "ec"), "ec");
     assert_eq!(type_in(&mut machine, "ho spl"), "ho spl");
     assert_eq!(type_in(&mut machine, "it\n"), "it\nsplit\n> ");
+}
+
+#[test]
+fn a_breakpoint_enters_the_trap_handler_and_returns_to_the_console() {
+    let mut machine = booted();
+    let ebreak = label(&machine, "cmd_trap") + 8;
+    assert_eq!(
+        type_in(&mut machine, "trap\n"),
+        format!(
+            "trap\ntrap: breakpoint (cause 3) at {ebreak:#x}, tval {ebreak:#x}\nback from trap\n> "
+        )
+    );
+    assert_eq!(machine.cpu().privilege(), Privilege::Machine);
+}
+
+#[test]
+fn a_load_from_unmapped_memory_is_reported_and_skipped() {
+    let mut machine = booted();
+    let load = label(&machine, "cmd_fault") + 12;
+    assert_eq!(
+        type_in(&mut machine, "fault\n"),
+        format!(
+            "fault\ntrap: load access fault (cause 5) at {load:#x}, tval 0x8000000\nback from fault\n> "
+        )
+    );
+}
+
+#[test]
+fn the_console_keeps_working_after_traps() {
+    let mut machine = booted();
+    let sp = machine.cpu().reg(2);
+    for _ in 0..3 {
+        type_in(&mut machine, "trap\n");
+        type_in(&mut machine, "fault\n");
+    }
+    assert_eq!(machine.cpu().reg(2), sp);
+    assert_eq!(
+        type_in(&mut machine, "echo still here\n"),
+        "echo still here\nstill here\n> "
+    );
 }
 
 #[test]

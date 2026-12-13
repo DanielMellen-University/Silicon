@@ -2,8 +2,8 @@
 //!
 //! The kernel is RV64IM machine-mode code built by the in-repo assembler
 //! ([`crate::asm`]), so it needs no RISC-V cross toolchain. At its entry it
-//! clears its `.bss`, sets up a stack, brings up the UART,
-//! prints a boot banner and runs a line-based console over the
+//! clears its `.bss`, sets up a stack and a trap vector, brings up the
+//! UART, prints a boot banner and runs a line-based console over the
 //! serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
 //! connects the UART to host byte queues.
 //!
@@ -36,16 +36,53 @@ pub const LINE_MAX: usize = 63;
 pub const STEP_BUDGET: u64 = 2_000_000;
 
 const STACK_SIZE: u64 = 0x1000;
+const MIE: u16 = 0x304;
+const MTVEC: u16 = 0x305;
+const MEPC: u16 = 0x341;
+const MCAUSE: u16 = 0x342;
+const MTVAL: u16 = 0x343;
+/// An address that is neither RAM nor a device, for the `fault` command.
+const UNMAPPED: i64 = 0x0800_0000;
+
+/// Registers the trap handler saves: every caller-saved register plus
+/// the two callee-saved ones it uses itself.
+const TRAP_SAVED: [Reg; 18] = [
+    RA, T0, T1, T2, T3, T4, T5, T6, A0, A1, A2, A3, A4, A5, A6, A7, S0, S1,
+];
+
+const CAUSES: [&str; 16] = [
+    "instruction address misaligned",
+    "instruction access fault",
+    "illegal instruction",
+    "breakpoint",
+    "load address misaligned",
+    "load access fault",
+    "store address misaligned",
+    "store access fault",
+    "environment call from U-mode",
+    "environment call from S-mode",
+    "reserved",
+    "environment call from M-mode",
+    "instruction page fault",
+    "load page fault",
+    "reserved",
+    "store page fault",
+];
+
 const HELP: &str = "commands:
   help        show this list
   echo TEXT   print TEXT
+  trap        raise a breakpoint and recover
+  fault       load from unmapped memory and recover
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 3] = [
+const COMMANDS: [(&str, &str); 5] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
+    ("trap", "cmd_trap"),
+    ("fault", "cmd_fault"),
     ("halt", "cmd_halt"),
 ];
 
@@ -71,7 +108,7 @@ fn pop(a: &mut Assembler, regs: &[Reg]) {
     a.addi(SP, SP, frame);
 }
 
-/// Entry: clear `.bss`, set the stack, start the console.
+/// Entry: clear `.bss`, set the stack and trap vector, start the console.
 fn boot(a: &mut Assembler) {
     a.label("_start");
     a.la(T0, "bss_start");
@@ -83,6 +120,8 @@ fn boot(a: &mut Assembler) {
     a.j("clear_bss");
     a.label("bss_clear");
     a.la(SP, "stack_top");
+    a.la(T0, "trap_vector");
+    a.csrw(MTVEC, T0);
     a.call("uart_init");
     a.la_str(
         A0,
@@ -156,6 +195,132 @@ fn uart_driver(a: &mut Assembler) {
     a.label("puts_done");
     pop(a, &[RA, S0]);
     a.ret();
+}
+
+/// `put_hex(a0)` prints `0x` and the hex digits without leading zeros;
+/// `put_dec(a0)` prints an unsigned decimal.
+fn numbers(a: &mut Assembler) {
+    a.label("put_hex");
+    push(a, &[RA, S0, S1, S2]);
+    a.mv(S0, A0);
+    a.li(A0, i64::from(b'0'));
+    a.call("putc");
+    a.li(A0, i64::from(b'x'));
+    a.call("putc");
+    a.li(S1, 60);
+    a.li(S2, 0);
+    a.label("hex_digit");
+    a.srl(T0, S0, S1);
+    a.andi(T0, T0, 15);
+    a.bnez(T0, "hex_emit");
+    a.bnez(S2, "hex_emit");
+    a.beqz(S1, "hex_emit");
+    a.j("hex_next");
+    a.label("hex_emit");
+    a.li(S2, 1);
+    a.la(T1, "hex_digits");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("putc");
+    a.label("hex_next");
+    a.beqz(S1, "hex_done");
+    a.addi(S1, S1, -4);
+    a.j("hex_digit");
+    a.label("hex_done");
+    pop(a, &[RA, S0, S1, S2]);
+    a.ret();
+
+    // Digits are built backwards in a 20-byte buffer above the saved
+    // registers, enough for any u64.
+    a.label("put_dec");
+    a.addi(SP, SP, -48);
+    a.sd(RA, 0, SP);
+    a.sd(S0, 8, SP);
+    a.sd(S1, 16, SP);
+    a.mv(S0, A0);
+    a.addi(S1, SP, 44);
+    a.li(T2, 10);
+    a.label("dec_digit");
+    a.remu(T0, S0, T2);
+    a.divu(S0, S0, T2);
+    a.addi(T0, T0, i64::from(b'0'));
+    a.addi(S1, S1, -1);
+    a.sb(T0, 0, S1);
+    a.bnez(S0, "dec_digit");
+    a.label("dec_print");
+    a.addi(T0, SP, 44);
+    a.beq(S1, T0, "dec_done");
+    a.lbu(A0, 0, S1);
+    a.call("putc");
+    a.addi(S1, S1, 1);
+    a.j("dec_print");
+    a.label("dec_done");
+    a.ld(RA, 0, SP);
+    a.ld(S0, 8, SP);
+    a.ld(S1, 16, SP);
+    a.addi(SP, SP, 48);
+    a.ret();
+}
+
+/// Machine trap handler: count the trap, report it on the console, step
+/// past a synchronous exception, mask an unexpected interrupt, and return.
+fn traps(a: &mut Assembler) {
+    a.align(4);
+    a.label("trap_vector");
+    push(a, &TRAP_SAVED);
+    a.la(T0, "trap_count");
+    a.ld(T1, 0, T0);
+    a.addi(T1, T1, 1);
+    a.sd(T1, 0, T0);
+    a.la_str(A0, "trap: ");
+    a.call("puts");
+    a.csrr(S0, MCAUSE);
+    a.bltz(S0, "trap_interrupt");
+
+    a.li(T0, CAUSES.len() as i64);
+    a.la_str(A0, "exception");
+    a.bgeu(S0, T0, "trap_named");
+    a.la(T1, "cause_names");
+    a.slli(T2, S0, 3);
+    a.add(T1, T1, T2);
+    a.ld(A0, 0, T1);
+    a.label("trap_named");
+    a.call("puts");
+    a.la_str(A0, " (cause ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, ") at ");
+    a.call("puts");
+    a.csrr(A0, MEPC);
+    a.call("put_hex");
+    a.la_str(A0, ", tval ");
+    a.call("puts");
+    a.csrr(A0, MTVAL);
+    a.call("put_hex");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.csrr(T0, MEPC);
+    a.addi(T0, T0, 4);
+    a.csrw(MEPC, T0);
+    a.j("trap_return");
+
+    a.label("trap_interrupt");
+    a.la_str(A0, "interrupt ");
+    a.call("puts");
+    a.slli(S1, S0, 1);
+    a.srli(S1, S1, 1);
+    a.mv(A0, S1);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.li(T0, 1);
+    a.sll(T0, T0, S1);
+    a.csrc(MIE, T0);
+
+    a.label("trap_return");
+    pop(a, &TRAP_SAVED);
+    a.mret();
 }
 
 /// `readline(a0 = buffer, a1 = size) -> a0 = length` with echo,
@@ -282,6 +447,23 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    a.label("cmd_trap");
+    push(a, &[RA]);
+    a.ebreak();
+    a.la_str(A0, "back from trap\n");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
+
+    a.label("cmd_fault");
+    push(a, &[RA]);
+    a.li(T0, UNMAPPED);
+    a.ld(T1, 0, T0);
+    a.la_str(A0, "back from fault\n");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
+
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");
     a.call("puts");
@@ -290,6 +472,13 @@ fn commands(a: &mut Assembler) {
 
 /// Read-only tables, then the zero-filled `.bss`.
 fn data(a: &mut Assembler) {
+    a.label("hex_digits");
+    a.bytes(b"0123456789abcdef");
+    a.align(8);
+    a.label("cause_names");
+    for index in 0..CAUSES.len() {
+        a.address(&format!("cause_{index}"));
+    }
     a.label("command_table");
     for (name, handler) in COMMANDS {
         a.address(&format!("name_{name}"));
@@ -297,12 +486,17 @@ fn data(a: &mut Assembler) {
     }
     a.dword(0);
     a.dword(0);
+    for (index, cause) in CAUSES.iter().enumerate() {
+        a.label(&format!("cause_{index}"));
+        a.asciz(cause);
+    }
     for (name, _) in COMMANDS {
         a.label(&format!("name_{name}"));
         a.asciz(name);
     }
 
     a.bss("bss_start", 0, 16);
+    a.bss("trap_count", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
     a.bss("stack", STACK_SIZE, 16);
@@ -315,6 +509,8 @@ pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
     uart_driver(&mut a);
+    numbers(&mut a);
+    traps(&mut a);
     readline(&mut a);
     commands(&mut a);
     data(&mut a);
@@ -429,6 +625,7 @@ mod tests {
         assert_eq!(stack_top % 16, 0);
         assert_eq!(stack_top - program.label("stack").unwrap(), STACK_SIZE);
         assert!(program.end() <= RAM_SIZE as u64);
+        assert_eq!(program.label("trap_vector").unwrap() % 4, 0);
     }
 
     #[test]

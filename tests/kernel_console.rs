@@ -47,7 +47,15 @@ fn help_lists_every_command() {
     let mut machine = booted();
     let output = type_in(&mut machine, "help\n");
     assert!(output.starts_with("help\ncommands:\n"));
-    for command in ["help", "echo TEXT", "trap", "fault", "halt"] {
+    for command in [
+        "help",
+        "echo TEXT",
+        "uptime",
+        "info",
+        "trap",
+        "fault",
+        "halt",
+    ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");
     }
     assert!(output.ends_with("\n> "));
@@ -126,6 +134,46 @@ fn input_can_arrive_in_pieces() {
     assert_eq!(type_in(&mut machine, "ec"), "ec");
     assert_eq!(type_in(&mut machine, "ho spl"), "ho spl");
     assert_eq!(type_in(&mut machine, "it\n"), "it\nsplit\n> ");
+}
+
+fn uptime(machine: &mut Machine) -> u64 {
+    let output = type_in(machine, "uptime\n");
+    let ticks = output
+        .strip_prefix("uptime\nuptime: ")
+        .and_then(|rest| rest.strip_suffix(" ticks\n> "))
+        .unwrap_or_else(|| panic!("{output:?}"));
+    ticks.parse().unwrap()
+}
+
+#[test]
+fn uptime_reports_timer_ticks_that_grow() {
+    let mut machine = booted();
+    let first = uptime(&mut machine);
+    assert!(first > 0 && first < machine.cpu().clint.mtime());
+    let second = uptime(&mut machine);
+    assert!(second > first);
+    assert!(second < machine.cpu().clint.mtime());
+}
+
+#[test]
+fn info_reports_the_trap_vector_stack_and_trap_count() {
+    let mut machine = booted();
+    let output = type_in(&mut machine, "info\n");
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines[0], "info");
+    assert_eq!(lines[1], "mode: machine");
+    assert_eq!(
+        lines[2],
+        format!("trap vector: {:#x}", label(&machine, "trap_vector"))
+    );
+    let sp = u64::from_str_radix(lines[3].strip_prefix("stack pointer: 0x").unwrap(), 16).unwrap();
+    assert!(sp > label(&machine, "stack") && sp < label(&machine, "stack_top"));
+    assert_eq!(lines[4], "traps taken: 0");
+    assert_eq!(lines[5], "> ");
+
+    type_in(&mut machine, "trap\n");
+    type_in(&mut machine, "fault\n");
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 2\n"));
 }
 
 #[test]

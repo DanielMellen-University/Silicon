@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 
 use crate::{
     asm::{Assembler, Program, Reg, reg::*},
+    clint::CLINT_BASE,
     cpu::Cpu,
     elf, uart,
 };
@@ -36,6 +37,7 @@ pub const LINE_MAX: usize = 63;
 pub const STEP_BUDGET: u64 = 2_000_000;
 
 const STACK_SIZE: u64 = 0x1000;
+const MTIME: u64 = CLINT_BASE + 0xbff8;
 const MIE: u16 = 0x304;
 const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
@@ -72,15 +74,19 @@ const CAUSES: [&str; 16] = [
 const HELP: &str = "commands:
   help        show this list
   echo TEXT   print TEXT
+  uptime      timer ticks since boot
+  info        trap vector, stack and trap count
   trap        raise a breakpoint and recover
   fault       load from unmapped memory and recover
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 5] = [
+const COMMANDS: [(&str, &str); 7] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
+    ("uptime", "cmd_uptime"),
+    ("info", "cmd_info"),
     ("trap", "cmd_trap"),
     ("fault", "cmd_fault"),
     ("halt", "cmd_halt"),
@@ -445,6 +451,40 @@ fn commands(a: &mut Assembler) {
     a.li(A0, i64::from(b'\n'));
     a.call("putc");
     pop(a, &[RA]);
+    a.ret();
+
+    a.label("cmd_uptime");
+    push(a, &[RA, S0]);
+    a.li(T0, MTIME as i64);
+    a.ld(S0, 0, T0);
+    a.la_str(A0, "uptime: ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " ticks\n");
+    a.call("puts");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    a.label("cmd_info");
+    push(a, &[RA, S0]);
+    a.mv(S0, SP);
+    a.la_str(A0, "mode: machine\ntrap vector: ");
+    a.call("puts");
+    a.csrr(A0, MTVEC);
+    a.call("put_hex");
+    a.la_str(A0, "\nstack pointer: ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_hex");
+    a.la_str(A0, "\ntraps taken: ");
+    a.call("puts");
+    a.la(T0, "trap_count");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA, S0]);
     a.ret();
 
     a.label("cmd_trap");

@@ -69,6 +69,10 @@ const DELEGATED: i64 = 0x1ff | 1 << 12 | 1 << 13 | 1 << 15;
 /// An address with no page table entry, for the `fault` command.
 const UNMAPPED: i64 = 0x0800_0000;
 
+/// Virtual address where the kernel maps its test page a second time,
+/// read-only, far above physical RAM.
+pub const ALIAS: u64 = 0x20_0000_0000;
+
 /// Size of a base page, and of a leaf at each higher Sv39 level.
 pub const PAGE_SIZE: u64 = 1 << 12;
 const MEGAPAGE: u64 = 1 << 21;
@@ -83,6 +87,8 @@ const PTE_A: i64 = 1 << 6;
 const PTE_D: i64 = 1 << 7;
 /// Kernel code and read-only data.
 const TEXT: i64 = PTE_V | PTE_R | PTE_X | PTE_A;
+/// The read-only alias of the test page.
+const READ_ONLY: i64 = PTE_V | PTE_R | PTE_A;
 /// Kernel `.bss`, free RAM and device registers.
 const DATA: i64 = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
 
@@ -120,11 +126,13 @@ const HELP: &str = "commands:
   info        trap vector, stack and trap count
   trap        raise a breakpoint and recover
   fault       load from an unmapped page and recover
+  vm          paging status and an aliased page check
+  protect     store to a read-only page and recover
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 9] = [
+const COMMANDS: [(&str, &str); 11] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -133,6 +141,8 @@ const COMMANDS: [(&str, &str); 9] = [
     ("info", "cmd_info"),
     ("trap", "cmd_trap"),
     ("fault", "cmd_fault"),
+    ("vm", "cmd_vm"),
+    ("protect", "cmd_protect"),
     ("halt", "cmd_halt"),
 ];
 
@@ -573,6 +583,12 @@ fn vm(a: &mut Assembler) {
     // The UART and the virtio disk share one 2 MiB page.
     a.li(A0, uart::BASE_ADDRESS as i64);
     identity(a, 1, DATA, 1);
+    a.li(A0, ALIAS as i64);
+    a.la(A1, "test_page");
+    a.li(A2, 1);
+    a.li(A3, READ_ONLY);
+    a.li(A4, 0);
+    a.call("map_range");
     a.la(T0, "page_tables");
     a.srli(T0, T0, 12);
     a.li(T1, SATP_SV39);
@@ -804,6 +820,68 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // vm: show satp, then bump the counter in the test page through its
+    // identity mapping and read it back through the read-only alias.
+    a.label("cmd_vm");
+    push(a, &[RA, S0, S1]);
+    a.la_str(A0, "paging: ");
+    a.call("puts");
+    a.csrr(T0, SATP);
+    a.srli(T0, T0, 60);
+    a.li(T1, SATP_SV39);
+    a.la_str(A0, "sv39");
+    a.beq(T0, T1, "vm_mode");
+    a.la_str(A0, "off");
+    a.label("vm_mode");
+    a.call("puts");
+    a.la_str(A0, "\nsatp: ");
+    a.call("puts");
+    a.csrr(A0, SATP);
+    a.call("put_hex");
+    a.la_str(A0, "\nalias: ");
+    a.call("puts");
+    a.li(A0, ALIAS as i64);
+    a.call("put_hex");
+    a.la_str(A0, " -> ");
+    a.call("puts");
+    a.la(A0, "test_page");
+    a.call("put_hex");
+    a.la_str(A0, " read-only\nwrote ");
+    a.call("puts");
+    a.la(T0, "test_page");
+    a.ld(S0, 0, T0);
+    a.addi(S0, S0, 1);
+    a.sd(S0, 0, T0);
+    a.li(T0, ALIAS as i64);
+    a.ld(S1, 0, T0);
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " at ");
+    a.call("puts");
+    a.la(A0, "test_page");
+    a.call("put_hex");
+    a.la_str(A0, ", read ");
+    a.call("puts");
+    a.mv(A0, S1);
+    a.call("put_dec");
+    a.la_str(A0, " at ");
+    a.call("puts");
+    a.li(A0, ALIAS as i64);
+    a.call("put_hex");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    a.label("cmd_protect");
+    push(a, &[RA]);
+    a.li(T0, ALIAS as i64);
+    a.sd(ZERO, 0, T0);
+    a.la_str(A0, "back from protect\n");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
+
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");
     a.call("puts");
@@ -838,6 +916,7 @@ fn data(a: &mut Assembler) {
     a.bss("bss_start", 0, PAGE_SIZE);
     a.bss("page_tables", PAGE_TABLES * PAGE_SIZE, PAGE_SIZE);
     a.bss("page_next", 8, 8);
+    a.bss("test_page", PAGE_SIZE, PAGE_SIZE);
     a.bss("trap_count", 8, 8);
     a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);

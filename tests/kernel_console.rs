@@ -2,7 +2,7 @@
 //! through the UART, the way a person at a serial terminal would.
 
 use silicon::cpu::Privilege;
-use silicon::kernel::{BASE, LINE_MAX, Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
+use silicon::kernel::{ALIAS, BASE, LINE_MAX, Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -56,6 +56,8 @@ fn help_lists_every_command() {
         "info",
         "trap",
         "fault",
+        "vm",
+        "protect",
         "halt",
     ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");
@@ -210,6 +212,7 @@ fn the_console_keeps_working_after_traps() {
     for _ in 0..3 {
         type_in(&mut machine, "trap\n");
         type_in(&mut machine, "fault\n");
+        type_in(&mut machine, "protect\n");
     }
     assert_eq!(machine.cpu().reg(2), sp);
     assert_eq!(
@@ -361,4 +364,51 @@ fn the_console_stays_responsive_between_ticks() {
     }
     assert!(machine.ticks() >= 10);
     assert_eq!(machine.cpu().uart.dropped_tx(), 0);
+}
+
+fn test_page(machine: &Machine) -> u64 {
+    let bytes = machine
+        .cpu()
+        .memory
+        .read(label(machine, "test_page"), 8)
+        .unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+#[test]
+fn vm_reads_the_test_page_back_through_its_read_only_alias() {
+    let mut machine = booted();
+    let page = label(&machine, "test_page");
+    let pte = leaf(&machine, ALIAS).unwrap();
+    assert_eq!(pte & (R | W | X), R);
+    assert_eq!((pte >> 10) << 12, page);
+    let satp = 8 << 60 | label(&machine, "page_tables") >> 12;
+    for count in 1..=2 {
+        assert_eq!(
+            type_in(&mut machine, "vm\n"),
+            format!(
+                "vm\npaging: sv39\nsatp: {satp:#x}\nalias: {ALIAS:#x} -> {page:#x} read-only\n\
+                 wrote {count} at {page:#x}, read {count} at {ALIAS:#x}\n> "
+            )
+        );
+        assert_eq!(test_page(&machine), count);
+    }
+}
+
+#[test]
+fn a_store_to_the_read_only_alias_is_a_store_page_fault() {
+    let mut machine = booted();
+    type_in(&mut machine, "vm\n");
+    let store = label(&machine, "cmd_protect") + 16;
+    let word = machine.cpu().memory.read(store, 4).unwrap();
+    assert_eq!(word[0] & 0x7f, 0x23);
+    assert_eq!(
+        type_in(&mut machine, "protect\n"),
+        format!(
+            "protect\ntrap: store page fault (cause 15) at {store:#x}, tval {ALIAS:#x}\nback from protect\n> "
+        )
+    );
+    assert_eq!(test_page(&machine), 1);
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 1\n"));
+    assert_eq!(type_in(&mut machine, "echo ok\n"), "echo ok\nok\n> ");
 }

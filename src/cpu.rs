@@ -170,6 +170,29 @@ impl Cpu {
         }
     }
 
+    /// Physical address of the instruction at the PC, when the next hart
+    /// step would fetch it rather than take an interrupt. `None` leaves
+    /// that step to the interpreter, which raises any fetch trap.
+    pub(crate) fn block_entry(&mut self) -> Option<u64> {
+        self.refresh_pending();
+        if self.csrs.interrupt_ready(self.mode) {
+            return None;
+        }
+        check_pc(self.pc).ok()?;
+        self.translate(self.pc, 4, Access::Fetch).ok()
+    }
+
+    /// The register file, for translated code to read and write.
+    pub(crate) fn registers_ptr(&mut self) -> *mut u64 {
+        self.registers.as_mut_ptr()
+    }
+
+    /// Account for `retired` steps run by translated code.
+    pub(crate) fn finish_block(&mut self, pc: u64, retired: u64) {
+        self.pc = pc;
+        self.clint.tick(retired);
+    }
+
     /// Mirror device interrupt lines into the PLIC, and CLINT and PLIC
     /// output lines into `mip`.
     fn refresh_pending(&mut self) {

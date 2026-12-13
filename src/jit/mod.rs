@@ -234,6 +234,10 @@ struct Block {
     len: u64,
     /// `None` when the first instruction is left to the interpreter.
     code: Option<exec::ExecBuffer>,
+    /// Set once the first instruction reached a device. Later runs leave
+    /// it to the interpreter without entering native code; a polling loop
+    /// would otherwise enter and leave on every pass.
+    device_first: std::cell::Cell<bool>,
 }
 
 /// A cheap hash for block keys, which are already well spread addresses.
@@ -351,7 +355,7 @@ impl Jit {
         loop {
             let pc = cpu.pc();
             let block = self.lookup(cpu, (pc, physical));
-            let Some(code) = block.code.as_ref() else {
+            let Some(code) = block.code.as_ref().filter(|_| !block.device_first.get()) else {
                 return (total, true);
             };
             if block.len > budget - total || !timer_steady(cpu, block.len) {
@@ -380,6 +384,9 @@ impl Jit {
                 .into_iter()
                 .find(|exit| *exit as u64 == context.exit)
                 .expect("translated code reports an exit");
+            if retired == 0 {
+                block.device_first.set(exit == Exit::Device);
+            }
             self.stats.exits[exit.index()] += 1;
             if retired == 0 {
                 return (total, true);
@@ -479,6 +486,7 @@ impl Block {
             code: (translation.len > 0)
                 .then(|| exec::ExecBuffer::new(&translation.code))
                 .flatten(),
+            device_first: std::cell::Cell::new(false),
         }
     }
 

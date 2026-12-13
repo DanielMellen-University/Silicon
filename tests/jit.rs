@@ -230,7 +230,7 @@ fn the_kernel_boots_with_paging_and_timer_ticks_on_both_paths() {
     // loads the interpreter runs. Everything else is native.
     assert!(stats.native_share() > 0.69, "{stats:?}");
     assert!(stats.hit_rate() > 0.99, "{stats:?}");
-    assert!(stats.exits(Exit::Device) > 1000, "{stats:?}");
+    assert!(stats.exits(Exit::Device) > 0, "{stats:?}");
     assert!(stats.flushes >= 1, "satp and sfence.vma flush: {stats:?}");
 }
 

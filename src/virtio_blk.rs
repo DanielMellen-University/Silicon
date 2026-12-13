@@ -27,6 +27,8 @@ use std::fmt;
 pub const SECTOR_SIZE: usize = 512;
 /// `MagicValue` register: the ASCII bytes `virt` as a little-endian word.
 pub const MAGIC_VALUE: u32 = 0x7472_6976;
+/// PLIC source the disk interrupt line drives (first virtio slot on QEMU `virt`).
+pub const IRQ: u32 = 1;
 /// `Version` register: modern (non-legacy) virtio-mmio.
 pub const VERSION: u32 = 2;
 /// `DeviceID` register value for a block device.

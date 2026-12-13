@@ -13,6 +13,7 @@ use crate::{
     memory::{Memory, MemoryError},
     plic::{PLIC_BASE, PLIC_SIZE, Plic},
     uart::{self, Uart},
+    virtio_blk::{self, VirtioBlk},
 };
 
 /// Synchronous stop conditions reported by the reference interpreter.
@@ -59,13 +60,16 @@ pub enum HartStep {
     },
 }
 
-/// A single RV64 hart with flat RAM plus CLINT, PLIC and UART devices.
+/// A single RV64 hart with flat RAM plus CLINT, PLIC, UART and an optional
+/// virtio block disk.
 ///
 /// The CLINT sits at [`CLINT_BASE`], the PLIC at [`PLIC_BASE`] and the
 /// UART at [`uart::BASE_ADDRESS`] in the guest physical map; loads and
 /// stores there go to the devices instead of RAM. `mtime` ticks once per
 /// retired instruction, and the UART interrupt drives PLIC source
-/// [`uart::IRQ`].
+/// [`uart::IRQ`]. A disk attached with [`Cpu::with_disk`] answers at
+/// [`virtio_blk::MMIO_BASE`], runs its queue against guest RAM when the
+/// guest notifies it, and drives PLIC source [`virtio_blk::IRQ`].
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
@@ -76,6 +80,7 @@ pub struct Cpu {
     pub clint: Clint,
     pub plic: Plic,
     pub uart: Uart,
+    pub disk: Option<VirtioBlk>,
 }
 
 impl Cpu {
@@ -90,7 +95,19 @@ impl Cpu {
             clint: Clint::new(),
             plic: Plic::new(),
             uart: Uart::new(),
+            disk: None,
         }
+    }
+
+    /// Attach a virtio block disk to the bus.
+    pub fn with_disk(mut self, disk: VirtioBlk) -> Self {
+        self.disk = Some(disk);
+        self
+    }
+
+    fn disk_window(&mut self, address: u64) -> Option<&mut VirtioBlk> {
+        let window = virtio_blk::MMIO_BASE..virtio_blk::MMIO_BASE + virtio_blk::MMIO_SIZE;
+        self.disk.as_mut().filter(|_| window.contains(&address))
     }
 
     /// Start a hart at the entry of a supported static RV64 executable.
@@ -161,6 +178,15 @@ impl Cpu {
         } else {
             self.plic.lower(uart::IRQ);
         }
+        if self
+            .disk
+            .as_ref()
+            .is_some_and(|disk| disk.interrupt_status() != 0)
+        {
+            self.plic.raise(virtio_blk::IRQ);
+        } else {
+            self.plic.lower(virtio_blk::IRQ);
+        }
         let mut bits = 0;
         if self.clint.software_pending() {
             bits |= privilege::MSIP;
@@ -193,7 +219,10 @@ impl Cpu {
                 _ => Err(miss()),
             })
         } else {
-            None
+            self.disk_window(address).map(|disk| match size {
+                4 => Ok(u64::from(disk.read_mmio(address))),
+                _ => Err(miss()),
+            })
         }
     }
 
@@ -216,6 +245,18 @@ impl Cpu {
                 1 => self.uart.write_at(address, value as u8).or_else(|_| miss()),
                 _ => miss(),
             })
+        } else if self.disk_window(address).is_some() {
+            if size != 4 {
+                return Some(miss());
+            }
+            let disk = self.disk.as_mut().unwrap();
+            disk.write_mmio(address, value as u32);
+            if disk.notify_pending() {
+                // A malformed chain sets the device FAILED status bit,
+                // which the guest driver reads back.
+                let _ = disk.process_queue(self.memory.bytes_mut());
+            }
+            Some(Ok(()))
         } else {
             None
         }
@@ -898,6 +939,64 @@ mod tests {
         assert_eq!(cpu.step_hart(), HartStep::Retired);
         assert!(cpu.plic.external_pending(0));
         assert_eq!(cpu.plic.claim(0), uart::IRQ);
+        assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
+    }
+
+    #[test]
+    fn a_guest_notify_runs_the_disk_queue_and_raises_its_plic_source() {
+        use virtio_blk::{DESC_F_NEXT, DESC_F_WRITE, MMIO_BASE, REQ_OUT, SECTOR_SIZE, reg};
+        let mut disk = VirtioBlk::new_sectors(4);
+        for (offset, value) in [
+            (reg::QUEUE_NUM, 8),
+            (reg::QUEUE_DESC_LOW, 0x000),
+            (reg::QUEUE_AVAIL_LOW, 0x400),
+            (reg::QUEUE_USED_LOW, 0x800),
+            (reg::QUEUE_READY, 1),
+        ] {
+            disk.write_mmio(MMIO_BASE + offset, value);
+        }
+        let mut cpu = Cpu::new(0x2000, 0x1800).with_disk(disk);
+        let mut put = |at: u64, bytes: &[u8]| cpu.memory.write(at, bytes).unwrap();
+        for (index, address, len, flags, next) in [
+            (0_u64, 0xc00_u64, 16_u32, DESC_F_NEXT, 1_u16),
+            (1, 0x1000, SECTOR_SIZE as u32, DESC_F_NEXT, 2),
+            (2, 0x1400, 1, DESC_F_WRITE, 0),
+        ] {
+            let mut desc = address.to_le_bytes().to_vec();
+            desc.extend(len.to_le_bytes());
+            desc.extend(flags.to_le_bytes());
+            desc.extend(next.to_le_bytes());
+            put(index * 16, &desc);
+        }
+        put(0xc00, &REQ_OUT.to_le_bytes());
+        put(0xc08, &1_u64.to_le_bytes());
+        put(0x1000, &[0xa5; SECTOR_SIZE]);
+        put(0x1400, &[0xff]);
+        put(0x402, &1_u16.to_le_bytes());
+
+        let mut a = Assembler::new(0x1800);
+        a.li(T0, MMIO_BASE as i64);
+        a.sw(ZERO, reg::QUEUE_NOTIFY as i64, T0);
+        a.lw(A0, reg::INTERRUPT_STATUS as i64, T0);
+        a.nop();
+        a.sh(ZERO, reg::QUEUE_NOTIFY as i64, T0);
+        cpu.memory
+            .write(0x1800, &a.finish().unwrap().bytes)
+            .unwrap();
+        cpu.plic.write(4 * u64::from(virtio_blk::IRQ), 4, 1);
+        cpu.plic.write(0x2000, 4, 1 << virtio_blk::IRQ);
+        for _ in 0..4 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+        }
+        let disk = cpu.disk.as_ref().unwrap();
+        assert_eq!(disk.write_count(), 1);
+        assert_eq!(
+            &disk.image()[SECTOR_SIZE..2 * SECTOR_SIZE],
+            &[0xa5; SECTOR_SIZE]
+        );
+        assert_eq!(cpu.memory.read(0x1400, 1).unwrap(), &[0]);
+        assert_eq!(cpu.reg(10), 1);
+        assert_eq!(cpu.plic.claim(0), virtio_blk::IRQ);
         assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
     }
 }

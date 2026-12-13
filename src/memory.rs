@@ -24,6 +24,11 @@ impl Memory {
         Ok(())
     }
 
+    /// All of RAM, for devices that read and write guest memory directly.
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
     pub(crate) fn range(
         &self,
         address: u64,

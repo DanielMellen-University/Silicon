@@ -25,7 +25,7 @@ and uses their virtual addresses as offsets into the caller-sized RAM.
 A breakpoint, environment call, illegal instruction, or failed access returns
 a trap to the caller, without advancing the program counter.
 
-There are no C-extension compressed instructions or JIT yet. The interpreter supports `FENCE.I` alongside RV64IM and traps
+There are no C-extension compressed instructions. The interpreter supports `FENCE.I` alongside RV64IM and traps
 unaligned data accesses by default. The test environment opts into unaligned
 data loads and stores; instruction addresses must still be 4-byte aligned.
 
@@ -157,6 +157,44 @@ On a terminal, keys go straight to the kernel and Ctrl-D leaves.
 `kernel::Machine` does the same from Rust: `send` types bytes, `run`
 steps until the kernel waits for input or halts, and `take_output` returns
 what it printed. `tests/kernel_console.rs` drives the console this way.
+
+## JIT
+
+On x86-64 Linux, `jit::Jit::run(&mut cpu, steps)` takes the same hart
+steps as calling `Cpu::step_hart` that many times, with the same final
+registers, PC, memory, `mtime` and traps, but runs straight-line integer
+code as native x86-64.
+
+- A block starts at the guest PC and covers up to 64 instructions in one
+  page: RV64I and `*W` arithmetic, shifts, compares, `lui`, `auipc`,
+  `mul`, `mulh`, `mulhsu`, `mulhu`, `mulw` and fences. A branch, `jal` or
+  `jalr` ends it.
+- Loads, stores, divides, CSR and system instructions, and anything
+  illegal end the block before them and run on the interpreter, which
+  handles devices, paging and traps.
+- `src/jit/x86.rs` encodes the baseline x86-64 instructions (no SSE or
+  AVX), and `src/jit/exec.rs` maps the code with `mmap`, then switches it
+  from writable to executable with `mprotect`. Translated code reads and
+  writes the guest registers in place.
+- Blocks are cached by guest PC and physical address. Each run first
+  compares the cached guest code with RAM, so rewritten code (for example
+  after a store and `fence.i`) or a page that now maps elsewhere is
+  translated again.
+- A block only runs when no interrupt is ready, the timer line cannot
+  change inside it and the step budget covers it, so interrupts land on
+  the same instruction as on the interpreter.
+
+Other targets build fine and interpret every step. `tests/jit.rs` runs
+random RV64IM programs and the kernel boot on both paths and compares
+state after every chunk. To time the two paths on a compute loop:
+
+```sh
+cargo run --release --example jit-bench
+```
+
+On the build box (x86-64 Linux) the loop runs about 7 times faster on the
+JIT, 17 to 20 million instructions per second on the interpreter against
+118 to 139 million on the JIT.
 
 ## Upstream RV64 tests
 

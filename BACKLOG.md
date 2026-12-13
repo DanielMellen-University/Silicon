@@ -12,7 +12,7 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 8. **Virtio block disk (done).** Disk device the guest reads and writes in sectors. Done when a guest test reads and writes sectors and checks the contents.
 9. **Own tiny kernel: boot and console (done).** Kernel entry, stack setup, printing over the UART. Done when the kernel prints its boot message on the interpreter.
 10. **Kernel traps, timer and paging (done).** Trap handler, timer ticks, turning on Sv39. Done when the kernel counts timer ticks while running with paging on.
-11. **JIT: basic blocks.** Translates straight-line RISC-V blocks into baseline x86-64 in executable memory. Done when translated blocks run on battlestation and match the interpreter's registers.
+11. **JIT: basic blocks (done).** Translates straight-line RISC-V blocks into baseline x86-64 in executable memory. Done when translated blocks run on battlestation and match the interpreter's registers.
 12. **JIT block cache and exits.** Reuses translated blocks, leaves JIT code on branches, traps and device access. Done when a loop runs from the cache, and a trap returns control to the emulator.
 13. **Differential testing.** Runs the same programs on interpreter and JIT and compares state. Done when riscv-tests and random instruction streams agree on both paths.
 14. **Kernel on the JIT.** Boots the kernel through the JIT. Done when the boot message and timer ticks match the interpreter run.

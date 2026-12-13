@@ -12,6 +12,7 @@ use crate::{
     elf::{ElfError, load_elf},
     memory::{Memory, MemoryError},
     plic::{PLIC_BASE, PLIC_SIZE, Plic},
+    uart::{self, Uart},
 };
 
 /// Synchronous stop conditions reported by the reference interpreter.
@@ -58,11 +59,13 @@ pub enum HartStep {
     },
 }
 
-/// A single RV64 hart with flat RAM plus CLINT and PLIC devices.
+/// A single RV64 hart with flat RAM plus CLINT, PLIC and UART devices.
 ///
-/// The CLINT sits at [`CLINT_BASE`] and the PLIC at [`PLIC_BASE`] in the
-/// guest physical map; loads and stores there go to the devices instead
-/// of RAM. `mtime` ticks once per retired instruction.
+/// The CLINT sits at [`CLINT_BASE`], the PLIC at [`PLIC_BASE`] and the
+/// UART at [`uart::BASE_ADDRESS`] in the guest physical map; loads and
+/// stores there go to the devices instead of RAM. `mtime` ticks once per
+/// retired instruction, and the UART interrupt drives PLIC source
+/// [`uart::IRQ`].
 pub struct Cpu {
     registers: [u64; 32],
     pc: u64,
@@ -72,6 +75,7 @@ pub struct Cpu {
     pub memory: Memory,
     pub clint: Clint,
     pub plic: Plic,
+    pub uart: Uart,
 }
 
 impl Cpu {
@@ -85,22 +89,16 @@ impl Cpu {
             memory: Memory::new(memory_size),
             clint: Clint::new(),
             plic: Plic::new(),
+            uart: Uart::new(),
         }
     }
 
     /// Start a hart at the entry of a supported static RV64 executable.
     pub fn from_elf(bytes: &[u8], memory_size: usize) -> Result<Self, ElfError> {
         let (memory, pc) = load_elf(bytes, memory_size)?;
-        Ok(Self {
-            registers: [0; 32],
-            pc,
-            mode: Privilege::Machine,
-            csrs: Csrs::default(),
-            allow_misaligned_data: false,
-            memory,
-            clint: Clint::new(),
-            plic: Plic::new(),
-        })
+        let mut cpu = Self::new(0, pc);
+        cpu.memory = memory;
+        Ok(cpu)
     }
 
     /// Let ordinary loads and stores access unaligned bytes in flat RAM.
@@ -155,8 +153,14 @@ impl Cpu {
         }
     }
 
-    /// Mirror CLINT and PLIC output lines into `mip`.
+    /// Mirror device interrupt lines into the PLIC, and CLINT and PLIC
+    /// output lines into `mip`.
     fn refresh_pending(&mut self) {
+        if self.uart.interrupt_pending() {
+            self.plic.raise(uart::IRQ);
+        } else {
+            self.plic.lower(uart::IRQ);
+        }
         let mut bits = 0;
         if self.clint.software_pending() {
             bits |= privilege::MSIP;
@@ -179,6 +183,15 @@ impl Cpu {
             Some(self.clint.read(address - CLINT_BASE, size).ok_or_else(miss))
         } else if (PLIC_BASE..PLIC_BASE + PLIC_SIZE).contains(&address) {
             Some(self.plic.read(address - PLIC_BASE, size).ok_or_else(miss))
+        } else if Uart::contains(address) {
+            Some(match size {
+                1 => self
+                    .uart
+                    .read_at(address)
+                    .map(u64::from)
+                    .map_err(|_| miss()),
+                _ => Err(miss()),
+            })
         } else {
             None
         }
@@ -197,6 +210,11 @@ impl Cpu {
                 Ok(())
             } else {
                 miss()
+            })
+        } else if Uart::contains(address) {
+            Some(match size {
+                1 => self.uart.write_at(address, value as u8).or_else(|_| miss()),
+                _ => miss(),
             })
         } else {
             None
@@ -464,6 +482,7 @@ fn sx(value: u32, bits: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::asm::{Assembler, reg::*};
 
     fn emit(cpu: &mut Cpu, address: u64, instruction: u32) {
         cpu.memory
@@ -846,5 +865,39 @@ mod tests {
             assert_eq!(cpu.pc(), 0);
             assert_eq!(cpu.reg(1), 99);
         }
+    }
+
+    #[test]
+    fn guest_bytes_reach_the_uart_and_its_interrupt_reaches_the_plic() {
+        let mut a = Assembler::new(0);
+        a.li(T0, uart::BASE_ADDRESS as i64);
+        for byte in *b"OK" {
+            a.li(T1, i64::from(byte));
+            a.sb(T1, uart::REG_DATA as i64, T0);
+        }
+        a.lbu(A0, uart::REG_DATA as i64, T0);
+        a.lbu(A1, uart::REG_LSR as i64, T0);
+        a.li(T1, i64::from(uart::IER_RX_READY));
+        a.sb(T1, uart::REG_IER as i64, T0);
+        a.nop();
+        a.lh(A2, 0, T0);
+        let program = a.finish().unwrap();
+        let mut cpu = Cpu::new(256, 0);
+        cpu.memory.write(0, &program.bytes).unwrap();
+        cpu.uart.push_input_bytes(b"xy");
+        cpu.plic.write(4 * u64::from(uart::IRQ), 4, 1);
+        cpu.plic.write(0x2000, 4, 1 << uart::IRQ);
+
+        while cpu.pc() < program.bytes.len() as u64 - 8 {
+            assert_eq!(cpu.step_hart(), HartStep::Retired);
+            assert!(!cpu.plic.external_pending(0));
+        }
+        assert_eq!(cpu.uart.drain_output(), b"OK");
+        assert_eq!(cpu.reg(10), u64::from(b'x'));
+        assert_ne!(cpu.reg(11) & u64::from(uart::LSR_DATA_READY), 0);
+        assert_eq!(cpu.step_hart(), HartStep::Retired);
+        assert!(cpu.plic.external_pending(0));
+        assert_eq!(cpu.plic.claim(0), uart::IRQ);
+        assert!(matches!(cpu.step(), Err(Trap::Memory(_))));
     }
 }

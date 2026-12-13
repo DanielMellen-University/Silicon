@@ -3,16 +3,19 @@
 //! The kernel is RV64IM machine-mode code built by the in-repo assembler
 //! ([`crate::asm`]), so it needs no RISC-V cross toolchain. At its entry it
 //! clears its `.bss`, sets up a stack, brings up the UART,
-//! prints a boot banner and stops in a
-//! halt loop. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
+//! prints a boot banner and runs a line-based console over the
+//! serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
 //! connects the UART to host byte queues.
 //!
 //! ```
 //! use silicon::kernel::{Machine, Stop};
 //!
 //! let mut machine = Machine::boot();
-//! assert_eq!(machine.run(1_000_000), Stop::Halted);
+//! assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
 //! assert!(machine.take_output().starts_with("Silicon tiny kernel"));
+//! machine.send("echo hi\n");
+//! machine.run(1_000_000);
+//! assert_eq!(machine.take_output(), "echo hi\nhi\n> ");
 //! ```
 
 use std::collections::VecDeque;
@@ -27,10 +30,25 @@ use crate::{
 pub const BASE: u64 = 0x1000;
 /// Guest RAM the runner gives the kernel.
 pub const RAM_SIZE: usize = 1 << 20;
+/// Longest console line the kernel keeps; extra typed bytes are ignored.
+pub const LINE_MAX: usize = 63;
 /// Default step budget for one [`Machine::run`] call in the helpers.
 pub const STEP_BUDGET: u64 = 2_000_000;
 
 const STACK_SIZE: u64 = 0x1000;
+const HELP: &str = "commands:
+  help        show this list
+  echo TEXT   print TEXT
+  halt        stop the kernel
+";
+
+/// Console commands in dispatch order: name and handler label.
+const COMMANDS: [(&str, &str); 3] = [
+    ("help", "cmd_help"),
+    ("echo", "cmd_echo"),
+    ("halt", "cmd_halt"),
+];
+
 /// Stack frame size for saving `regs`, keeping `sp` 16-byte aligned.
 fn frame(regs: &[Reg]) -> i64 {
     (regs.len() * 8).next_multiple_of(16) as i64
@@ -53,7 +71,7 @@ fn pop(a: &mut Assembler, regs: &[Reg]) {
     a.addi(SP, SP, frame);
 }
 
-/// Entry: clear `.bss`, set the stack, print the banner and halt.
+/// Entry: clear `.bss`, set the stack, start the console.
 fn boot(a: &mut Assembler) {
     a.label("_start");
     a.la(T0, "bss_start");
@@ -66,8 +84,24 @@ fn boot(a: &mut Assembler) {
     a.label("bss_clear");
     a.la(SP, "stack_top");
     a.call("uart_init");
-    a.la_str(A0, &format!("Silicon tiny kernel {}\n", crate::version()));
+    a.la_str(
+        A0,
+        &format!(
+            "Silicon tiny kernel {}\nType help for commands.\n",
+            crate::version()
+        ),
+    );
     a.call("puts");
+    a.label("shell");
+    a.la_str(A0, "> ");
+    a.call("puts");
+    a.la(A0, "line");
+    a.li(A1, LINE_MAX as i64 + 1);
+    a.call("readline");
+    a.la(A0, "line");
+    a.call("run_command");
+    a.j("shell");
+
     a.label("halt");
     a.j("halt");
 }
@@ -124,9 +158,153 @@ fn uart_driver(a: &mut Assembler) {
     a.ret();
 }
 
-/// The zero-filled `.bss`.
+/// `readline(a0 = buffer, a1 = size) -> a0 = length` with echo,
+/// backspace and CR, LF or CRLF line endings.
+fn readline(a: &mut Assembler) {
+    a.label("readline");
+    push(a, &[RA, S0, S1, S2]);
+    a.mv(S0, A0);
+    a.addi(S1, A1, -1);
+    a.li(S2, 0);
+    a.label("rl_next");
+    a.call("getc");
+    a.la(T2, "last_cr");
+    a.ld(T3, 0, T2);
+    a.sd(ZERO, 0, T2);
+    a.li(T0, i64::from(b'\n'));
+    a.bne(A0, T0, "rl_not_lf");
+    a.bnez(T3, "rl_next"); // the LF of a CRLF pair
+    a.j("rl_done");
+    a.label("rl_not_lf");
+    a.li(T0, i64::from(b'\r'));
+    a.bne(A0, T0, "rl_not_cr");
+    a.li(T0, 1);
+    a.sd(T0, 0, T2);
+    a.j("rl_done");
+    a.label("rl_not_cr");
+    a.li(T0, 8);
+    a.beq(A0, T0, "rl_backspace");
+    a.li(T0, 127);
+    a.beq(A0, T0, "rl_backspace");
+    a.li(T0, i64::from(b' '));
+    a.bltu(A0, T0, "rl_next");
+    a.bgeu(S2, S1, "rl_next");
+    a.add(T1, S0, S2);
+    a.sb(A0, 0, T1);
+    a.addi(S2, S2, 1);
+    a.call("putc");
+    a.j("rl_next");
+    a.label("rl_backspace");
+    a.beqz(S2, "rl_next");
+    a.addi(S2, S2, -1);
+    a.la_str(A0, "\x08 \x08");
+    a.call("puts");
+    a.j("rl_next");
+    a.label("rl_done");
+    a.add(T1, S0, S2);
+    a.sb(ZERO, 0, T1);
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.mv(A0, S2);
+    pop(a, &[RA, S0, S1, S2]);
+    a.ret();
+}
+
+/// `run_command(a0 = line)` skips leading spaces and dispatches through
+/// the command table. `match_word(a0 = line, a1 = name) -> a0` returns the
+/// argument text after the name, or 0 when the first word differs.
+fn commands(a: &mut Assembler) {
+    a.label("run_command");
+    push(a, &[RA, S0, S1]);
+    a.mv(S0, A0);
+    a.li(T1, i64::from(b' '));
+    a.label("rc_skip");
+    a.lbu(T0, 0, S0);
+    a.bne(T0, T1, "rc_dispatch");
+    a.addi(S0, S0, 1);
+    a.j("rc_skip");
+    a.label("rc_dispatch");
+    a.beqz(T0, "rc_done");
+    a.la(S1, "command_table");
+    a.label("rc_try");
+    a.ld(A1, 0, S1);
+    a.beqz(A1, "rc_unknown");
+    a.mv(A0, S0);
+    a.call("match_word");
+    a.bnez(A0, "rc_found");
+    a.addi(S1, S1, 16);
+    a.j("rc_try");
+    a.label("rc_found");
+    a.ld(T0, 8, S1);
+    a.jalr(RA, T0, 0);
+    a.j("rc_done");
+    a.label("rc_unknown");
+    a.la_str(A0, "unknown command: ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("puts");
+    a.la_str(A0, "\ntype help for commands\n");
+    a.call("puts");
+    a.label("rc_done");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    a.label("match_word");
+    a.label("mw_next");
+    a.lbu(T0, 0, A1);
+    a.beqz(T0, "mw_end");
+    a.lbu(T1, 0, A0);
+    a.bne(T0, T1, "mw_fail");
+    a.addi(A0, A0, 1);
+    a.addi(A1, A1, 1);
+    a.j("mw_next");
+    a.label("mw_end");
+    a.lbu(T1, 0, A0);
+    a.beqz(T1, "mw_ok");
+    a.li(T2, i64::from(b' '));
+    a.bne(T1, T2, "mw_fail");
+    a.addi(A0, A0, 1);
+    a.label("mw_ok");
+    a.ret();
+    a.label("mw_fail");
+    a.li(A0, 0);
+    a.ret();
+
+    a.label("cmd_help");
+    a.la_str(A0, HELP);
+    a.j("puts");
+
+    a.label("cmd_echo");
+    push(a, &[RA]);
+    a.call("puts");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA]);
+    a.ret();
+
+    a.label("cmd_halt");
+    a.la_str(A0, "halted\n");
+    a.call("puts");
+    a.j("halt");
+}
+
+/// Read-only tables, then the zero-filled `.bss`.
 fn data(a: &mut Assembler) {
+    a.label("command_table");
+    for (name, handler) in COMMANDS {
+        a.address(&format!("name_{name}"));
+        a.address(handler);
+    }
+    a.dword(0);
+    a.dword(0);
+    for (name, _) in COMMANDS {
+        a.label(&format!("name_{name}"));
+        a.asciz(name);
+    }
+
     a.bss("bss_start", 0, 16);
+    a.bss("last_cr", 8, 8);
+    a.bss("line", LINE_MAX as u64 + 1, 8);
     a.bss("stack", STACK_SIZE, 16);
     a.bss("stack_top", 0, 16);
     a.bss("bss_end", 0, 8);
@@ -137,6 +315,8 @@ pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
     uart_driver(&mut a);
+    readline(&mut a);
+    commands(&mut a);
     data(&mut a);
     a.finish().expect("the kernel source assembles")
 }
@@ -255,6 +435,6 @@ mod tests {
     fn the_run_budget_bounds_a_boot() {
         let mut machine = Machine::boot();
         assert_eq!(machine.run(10), Stop::StepLimit);
-        assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
+        assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
     }
 }

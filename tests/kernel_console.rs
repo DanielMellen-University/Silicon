@@ -2,7 +2,21 @@
 //! through the UART, the way a person at a serial terminal would.
 
 use silicon::cpu::Privilege;
-use silicon::kernel::{BASE, Machine, STEP_BUDGET, Stop};
+use silicon::kernel::{BASE, LINE_MAX, Machine, STEP_BUDGET, Stop};
+
+fn booted() -> Machine {
+    let mut machine = Machine::boot();
+    assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    machine.take_output();
+    machine
+}
+
+/// Type bytes and return what the kernel printed until it next waits.
+fn type_in(machine: &mut Machine, input: &str) -> String {
+    machine.send(input);
+    assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    machine.take_output()
+}
 
 fn label(machine: &Machine, name: &str) -> u64 {
     machine.program().label(name).unwrap()
@@ -13,14 +27,113 @@ fn boots_from_the_elf_entry_and_prints_its_banner() {
     let mut machine = Machine::boot();
     assert_eq!(machine.cpu().pc(), BASE);
     assert_eq!(machine.cpu().privilege(), Privilege::Machine);
-    assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
+    assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
     assert_eq!(
         machine.take_output(),
-        format!("Silicon tiny kernel {}\n", silicon::version())
+        format!(
+            "Silicon tiny kernel {}\nType help for commands.\n> ",
+            silicon::version()
+        )
     );
     let stack_top = label(&machine, "stack_top");
     let sp = machine.cpu().reg(2);
     assert!(sp <= stack_top && sp > label(&machine, "stack"));
     assert_eq!(machine.cpu().privilege(), Privilege::Machine);
     assert_eq!(machine.cpu().uart.dropped_tx(), 0);
+}
+
+#[test]
+fn help_lists_every_command() {
+    let mut machine = booted();
+    let output = type_in(&mut machine, "help\n");
+    assert!(output.starts_with("help\ncommands:\n"));
+    for command in ["help", "echo TEXT", "halt"] {
+        assert!(output.contains(&format!("\n  {command} ")), "{command}");
+    }
+    assert!(output.ends_with("\n> "));
+    assert_eq!(machine.cpu().uart.dropped_tx(), 0);
+}
+
+#[test]
+fn echo_prints_its_argument_and_unknown_commands_are_reported() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "echo hello, kernel\n"),
+        "echo hello, kernel\nhello, kernel\n> "
+    );
+    assert_eq!(type_in(&mut machine, "echo\n"), "echo\n\n> ");
+    assert_eq!(
+        type_in(&mut machine, "echoes\n"),
+        "echoes\nunknown command: echoes\ntype help for commands\n> "
+    );
+    assert_eq!(
+        type_in(&mut machine, "reboot now\n"),
+        "reboot now\nunknown command: reboot now\ntype help for commands\n> "
+    );
+}
+
+#[test]
+fn blank_lines_reprompt_and_leading_spaces_are_skipped() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "\n"), "\n> ");
+    assert_eq!(type_in(&mut machine, "   \n"), "   \n> ");
+    assert_eq!(type_in(&mut machine, "  echo x\n"), "  echo x\nx\n> ");
+}
+
+#[test]
+fn backspace_and_delete_erase_typed_bytes() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "echp\x08o hi\n"),
+        "echp\x08 \x08o hi\nhi\n> "
+    );
+    assert_eq!(
+        type_in(&mut machine, "\x7f\x7fecho ok\x7f\x7fyes\n"),
+        "echo ok\x08 \x08\x08 \x08yes\nyes\n> "
+    );
+}
+
+#[test]
+fn cr_lf_and_crlf_each_end_one_line() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "echo a\r\necho b\recho c\n"),
+        "echo a\na\n> echo b\nb\n> echo c\nc\n> "
+    );
+    assert_eq!(type_in(&mut machine, "\r\n\r\n"), "\n> \n> ");
+}
+
+#[test]
+fn other_control_bytes_are_ignored() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "ec\x1bho\t z\n"), "echo z\nz\n> ");
+}
+
+#[test]
+fn long_lines_keep_the_first_line_max_bytes() {
+    let mut machine = booted();
+    let typed = format!("echo {}", "x".repeat(100));
+    let kept = &typed[..LINE_MAX];
+    assert_eq!(
+        type_in(&mut machine, &format!("{typed}\n")),
+        format!("{kept}\n{}\n> ", &kept[5..])
+    );
+}
+
+#[test]
+fn input_can_arrive_in_pieces() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "ec"), "ec");
+    assert_eq!(type_in(&mut machine, "ho spl"), "ho spl");
+    assert_eq!(type_in(&mut machine, "it\n"), "it\nsplit\n> ");
+}
+
+#[test]
+fn halt_stops_the_kernel_for_good() {
+    let mut machine = booted();
+    machine.send("halt\necho ignored\n");
+    assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
+    assert_eq!(machine.take_output(), "halt\nhalted\n");
+    assert_eq!(machine.run(STEP_BUDGET), Stop::Halted);
+    assert_eq!(machine.take_output(), "");
 }

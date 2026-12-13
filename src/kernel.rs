@@ -38,9 +38,16 @@ pub const RAM_SIZE: usize = 1 << 20;
 pub const LINE_MAX: usize = 63;
 /// Default step budget for one [`Machine::run`] call in the helpers.
 pub const STEP_BUDGET: u64 = 2_000_000;
+/// `mtime` ticks between timer interrupts. `mtime` advances once per
+/// retired instruction.
+pub const TIMER_INTERVAL: u64 = 5_000;
 
 const STACK_SIZE: u64 = 0x1000;
 const MTIME: u64 = CLINT_BASE + 0xbff8;
+const MTIMECMP: u64 = CLINT_BASE + 0x4000;
+/// `mie.MTIE`, and `mcause` for a machine timer interrupt.
+const MTIE: i64 = 1 << 7;
+const TIMER_CAUSE: i64 = i64::MIN | 7;
 const MIE: u16 = 0x304;
 const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
@@ -107,7 +114,9 @@ const CAUSES: [&str; 16] = [
 const HELP: &str = "commands:
   help        show this list
   echo TEXT   print TEXT
-  uptime      timer ticks since boot
+  uptime      mtime since boot
+  ticks       timer interrupts since boot
+  sleep N     wait for N timer interrupts
   info        trap vector, stack and trap count
   trap        raise a breakpoint and recover
   fault       load from an unmapped page and recover
@@ -115,10 +124,12 @@ const HELP: &str = "commands:
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 7] = [
+const COMMANDS: [(&str, &str); 9] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
+    ("ticks", "cmd_ticks"),
+    ("sleep", "cmd_sleep"),
     ("info", "cmd_info"),
     ("trap", "cmd_trap"),
     ("fault", "cmd_fault"),
@@ -148,8 +159,8 @@ fn pop(a: &mut Assembler, regs: &[Reg]) {
 }
 
 /// Machine-mode entry: clear `.bss`, set the stack and machine trap
-/// vector, build the page tables, delegate exceptions and drop to
-/// supervisor mode at `supervisor_main`.
+/// vector, build the page tables, delegate exceptions, arm the timer and
+/// drop to supervisor mode at `supervisor_main`.
 fn boot(a: &mut Assembler) {
     a.label("_start");
     a.la(T0, "bss_start");
@@ -169,6 +180,9 @@ fn boot(a: &mut Assembler) {
     a.csrw(MEDELEG, T0);
     a.la(T0, "trap_vector");
     a.csrw(STVEC, T0);
+    a.call("timer_arm");
+    a.li(T0, MTIE);
+    a.csrs(MIE, T0);
     a.li(T0, MPP);
     a.csrc(MSTATUS, T0);
     a.li(T0, MPP_SUPERVISOR);
@@ -383,8 +397,10 @@ fn report_exception(a: &mut Assembler, h: &Handler) {
 
 /// Trap handlers. The supervisor handler gets every delegated exception:
 /// it reports it, steps past it and returns with `sret`. The machine
-/// handler reports anything else, masks an unexpected interrupt and
-/// returns with `mret`. Both run on the interrupted stack, which the
+/// handler counts timer interrupts and re-arms `mtimecmp`, reports
+/// anything else, masks an unexpected interrupt and returns with `mret`.
+/// Supervisor code never sees the timer: machine interrupts preempt it
+/// whatever `sstatus.SIE` says. Both run on the interrupted stack, which the
 /// identity map makes valid in either mode.
 fn traps(a: &mut Assembler) {
     a.align(4);
@@ -400,6 +416,15 @@ fn traps(a: &mut Assembler) {
     a.label("machine_trap");
     push(a, &TRAP_SAVED);
     a.csrr(S0, MACHINE.cause);
+    a.li(T0, TIMER_CAUSE);
+    a.bne(S0, T0, "machine_not_timer");
+    a.la(T0, "ticks");
+    a.ld(T1, 0, T0);
+    a.addi(T1, T1, 1);
+    a.sd(T1, 0, T0);
+    a.call("timer_arm");
+    a.j("machine_trap_return");
+    a.label("machine_not_timer");
     a.bltz(S0, "machine_interrupt");
     report_exception(a, &MACHINE);
 
@@ -423,6 +448,18 @@ fn traps(a: &mut Assembler) {
     a.label("machine_trap_return");
     pop(a, &TRAP_SAVED);
     a.mret();
+
+    // timer_arm: mtimecmp = mtime + TIMER_INTERVAL. Counting from now
+    // rather than from the last deadline means a late tick never queues
+    // up a burst of interrupts.
+    a.label("timer_arm");
+    a.li(T0, MTIME as i64);
+    a.ld(T1, 0, T0);
+    a.li(T2, TIMER_INTERVAL as i64);
+    a.add(T1, T1, T2);
+    a.li(T0, MTIMECMP as i64);
+    a.sd(T1, 0, T0);
+    a.ret();
 }
 
 /// Sv39 setup, run in machine mode before paging is on.
@@ -684,6 +721,51 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0]);
     a.ret();
 
+    a.label("cmd_ticks");
+    push(a, &[RA]);
+    a.la_str(A0, "timer ticks: ");
+    a.call("puts");
+    a.la(T0, "ticks");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA]);
+    a.ret();
+
+    // sleep N: N is decimal and defaults to 1. Spin until the machine
+    // timer handler has counted N more ticks.
+    a.label("cmd_sleep");
+    push(a, &[RA, S0, S1]);
+    a.li(S0, 0);
+    a.li(T1, 10);
+    a.label("sleep_digit");
+    a.lbu(T0, 0, A0);
+    a.addi(T0, T0, -i64::from(b'0'));
+    a.bgeu(T0, T1, "sleep_parsed");
+    a.mul(S0, S0, T1);
+    a.add(S0, S0, T0);
+    a.addi(A0, A0, 1);
+    a.j("sleep_digit");
+    a.label("sleep_parsed");
+    a.bnez(S0, "sleep_start");
+    a.li(S0, 1);
+    a.label("sleep_start");
+    a.la(T0, "ticks");
+    a.ld(S1, 0, T0);
+    a.add(S1, S1, S0);
+    a.label("sleep_wait");
+    a.ld(T1, 0, T0);
+    a.bltu(T1, S1, "sleep_wait");
+    a.la_str(A0, "slept ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " ticks\n");
+    a.call("puts");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
     a.label("cmd_info");
     push(a, &[RA, S0]);
     a.mv(S0, SP);
@@ -757,6 +839,7 @@ fn data(a: &mut Assembler) {
     a.bss("page_tables", PAGE_TABLES * PAGE_SIZE, PAGE_SIZE);
     a.bss("page_next", 8, 8);
     a.bss("trap_count", 8, 8);
+    a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
     a.bss("stack", STACK_SIZE, 16);
@@ -832,6 +915,13 @@ impl Machine {
     /// The assembled kernel, for looking up its labels.
     pub fn program(&self) -> &Program {
         &self.program
+    }
+
+    /// Timer interrupts the kernel has counted since boot.
+    pub fn ticks(&self) -> u64 {
+        let address = self.program.label("ticks").unwrap();
+        let bytes = self.cpu.memory.read(address, 8).unwrap();
+        u64::from_le_bytes(bytes.try_into().unwrap())
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.
@@ -913,5 +1003,15 @@ mod tests {
         let mut machine = Machine::boot();
         assert_eq!(machine.run(10), Stop::StepLimit);
         assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    }
+
+    #[test]
+    fn boot_leaves_the_timer_armed_for_the_next_tick() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        let clint = &machine.cpu().clint;
+        assert!(clint.mtimecmp() > clint.mtime());
+        assert!(clint.mtimecmp() - clint.mtime() <= TIMER_INTERVAL);
+        assert!(machine.ticks() <= clint.mtime() / TIMER_INTERVAL);
     }
 }

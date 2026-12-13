@@ -2,7 +2,7 @@
 //! through the UART, the way a person at a serial terminal would.
 
 use silicon::cpu::Privilege;
-use silicon::kernel::{BASE, LINE_MAX, Machine, STEP_BUDGET, Stop};
+use silicon::kernel::{BASE, LINE_MAX, Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -51,6 +51,8 @@ fn help_lists_every_command() {
         "help",
         "echo TEXT",
         "uptime",
+        "ticks",
+        "sleep N",
         "info",
         "trap",
         "fault",
@@ -290,4 +292,73 @@ fn page_faults_leave_the_page_tables_alone() {
     );
     assert_eq!(leaf(&machine, label(&machine, "line")), before);
     assert_eq!(leaf(&machine, 0x0800_0000), None);
+}
+
+fn ticks(machine: &mut Machine) -> u64 {
+    let output = type_in(machine, "ticks\n");
+    let ticks = output
+        .strip_prefix("ticks\ntimer ticks: ")
+        .and_then(|rest| rest.strip_suffix("\n> "))
+        .unwrap_or_else(|| panic!("{output:?}"));
+    ticks.parse().unwrap()
+}
+
+#[test]
+fn the_kernel_counts_timer_ticks_with_paging_on() {
+    let mut machine = booted();
+    let start = ticks(&mut machine);
+    assert!(start <= machine.ticks());
+    assert_eq!(
+        type_in(&mut machine, "sleep 5\n"),
+        "sleep 5\nslept 5 ticks\n> "
+    );
+    let after = ticks(&mut machine);
+    assert!((start + 5..=start + 6).contains(&after), "{start} {after}");
+    assert_eq!(after, machine.ticks());
+    assert_eq!(machine.cpu().privilege(), Privilege::Supervisor);
+    assert!(leaf(&machine, label(&machine, "ticks")).is_some());
+    let clint = &machine.cpu().clint;
+    assert!(clint.mtimecmp() > clint.mtime());
+}
+
+#[test]
+fn ticks_follow_mtime_at_the_timer_interval() {
+    let mut machine = booted();
+    let (ticks, mtime) = (machine.ticks(), machine.cpu().clint.mtime());
+    type_in(
+        &mut machine,
+        "sleep 40
+",
+    );
+    let ticks = machine.ticks() - ticks;
+    let elapsed = machine.cpu().clint.mtime() - mtime;
+    assert!(ticks >= 40);
+    assert!(elapsed >= (ticks - 1) * TIMER_INTERVAL);
+    // Each tick also pays for one handler run on top of the interval.
+    assert!(elapsed <= (ticks + 1) * (TIMER_INTERVAL + 200));
+}
+
+#[test]
+fn sleep_defaults_to_one_tick_and_timer_ticks_are_not_traps() {
+    let mut machine = booted();
+    let start = machine.ticks();
+    assert_eq!(type_in(&mut machine, "sleep\n"), "sleep\nslept 1 ticks\n> ");
+    assert!(machine.ticks() > start);
+    let output = type_in(&mut machine, "sleep 3\n");
+    assert!(!output.contains("trap"), "{output:?}");
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 0\n"));
+}
+
+#[test]
+fn the_console_stays_responsive_between_ticks() {
+    let mut machine = booted();
+    for round in 0..5 {
+        type_in(&mut machine, "sleep 2\n");
+        assert_eq!(
+            type_in(&mut machine, &format!("echo round {round}\n")),
+            format!("echo round {round}\nround {round}\n> ")
+        );
+    }
+    assert!(machine.ticks() >= 10);
+    assert_eq!(machine.cpu().uart.dropped_tx(), 0);
 }

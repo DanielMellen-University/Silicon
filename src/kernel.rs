@@ -947,6 +947,13 @@ pub fn image() -> Vec<u8> {
     elf::executable(program.base, BASE, &program.bytes, program.bss_size)
 }
 
+/// A CPU with the kernel image loaded, stopped at the entry point and
+/// ready to step. [`Machine`] wraps one; [`crate::difftest`] takes them
+/// directly.
+pub fn boot_cpu() -> Cpu {
+    Cpu::from_elf(&image(), RAM_SIZE).expect("the kernel image loads")
+}
+
 /// Why [`Machine::run`] returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
@@ -978,12 +985,9 @@ impl Default for Machine {
 impl Machine {
     /// Load the kernel ELF image and stop at its entry point.
     pub fn boot() -> Self {
-        let program = program();
-        let image = elf::executable(program.base, BASE, &program.bytes, program.bss_size);
-        let cpu = Cpu::from_elf(&image, RAM_SIZE).expect("the kernel image loads");
         Self {
-            cpu,
-            program,
+            cpu: boot_cpu(),
+            program: program(),
             input: VecDeque::new(),
             output: Vec::new(),
             jit: None,
@@ -1142,6 +1146,13 @@ mod tests {
         let mut machine = Machine::boot();
         assert_eq!(machine.run(10), Stop::StepLimit);
         assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    }
+
+    #[test]
+    fn boot_cpu_starts_at_the_entry_in_machine_mode() {
+        let cpu = boot_cpu();
+        assert_eq!(cpu.pc(), BASE);
+        assert_eq!(cpu.privilege(), crate::cpu::Privilege::Machine);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -995,6 +995,16 @@ impl Machine {
     }
 
     /// Like [`Machine::boot`], but [`Machine::run`] takes its steps on the JIT.
+    /// The output, timer ticks and machine state are the same.
+    ///
+    /// ```
+    /// use silicon::kernel::{Machine, Stop};
+    ///
+    /// let mut machine = Machine::boot_jit();
+    /// assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
+    /// assert!(machine.take_output().starts_with("Silicon tiny kernel"));
+    /// assert!(machine.uses_jit());
+    /// ```
     pub fn boot_jit() -> Self {
         Self {
             jit: Some(Jit::new()),

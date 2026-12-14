@@ -341,8 +341,11 @@ impl Jit {
             if watch(cpu) {
                 break;
             }
-            let (retired, interpret) = self.run_block(cpu, left);
+            let (retired, interpret, stopped) = self.run_block(cpu, left, watch);
             left -= retired;
+            if stopped {
+                break;
+            }
             if interpret && left > 0 {
                 if retired > 0 && watch(cpu) {
                     break;
@@ -359,17 +362,28 @@ impl Jit {
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    fn run_block(&mut self, _cpu: &mut Cpu, _budget: u64) -> (u64, bool) {
-        (0, true)
+    fn run_block(
+        &mut self,
+        _cpu: &mut Cpu,
+        _budget: u64,
+        _watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> (u64, bool, bool) {
+        (0, true, false)
     }
 
     /// Run translated blocks from the PC for as long as that is exact,
-    /// going straight from one block to the next. Returns the steps taken
-    /// and whether the next step belongs to the interpreter.
+    /// going straight from one block to the next. Returns the steps taken,
+    /// whether the next step belongs to the interpreter and whether
+    /// `watch` asked to stop between two blocks.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn run_block(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, bool) {
+    fn run_block(
+        &mut self,
+        cpu: &mut Cpu,
+        budget: u64,
+        watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> (u64, bool, bool) {
         let Some(mut physical) = cpu.block_entry() else {
-            return (0, true);
+            return (0, true, false);
         };
         // Native code changes no privilege, paging or interrupt state
         // except the timer line, so these hold for the whole chain.
@@ -381,10 +395,10 @@ impl Jit {
             let pc = cpu.pc();
             let block = self.lookup(cpu, (pc, physical));
             let Some(code) = block.code.as_ref().filter(|_| !block.device_first.get()) else {
-                return (total, true);
+                return (total, true, false);
             };
             if block.len > budget - total || !timer_steady(cpu, block.len) {
-                return (total, true);
+                return (total, true, false);
             }
             let mut context = Context {
                 next_pc: pc,
@@ -414,7 +428,7 @@ impl Jit {
             }
             self.stats.exits[exit.index()] += 1;
             if retired == 0 {
-                return (total, true);
+                return (total, true, false);
             }
             cpu.finish_block(context.next_pc, retired);
             self.stats.block_runs += 1;
@@ -424,17 +438,20 @@ impl Jit {
                 exit,
                 Exit::BranchTaken | Exit::BranchNotTaken | Exit::Jump | Exit::End
             ) {
-                return (total, exit.needs_interpreter());
+                return (total, exit.needs_interpreter(), false);
             }
             if total == budget || cpu.clint.timer_pending() != timer {
-                return (total, false);
+                return (total, false, false);
+            }
+            if watch(cpu) {
+                return (total, false, true);
             }
             physical = if fetch_bare {
                 cpu.pc()
             } else {
                 match cpu.block_entry() {
                     Some(physical) => physical,
-                    None => return (total, true),
+                    None => return (total, true, false),
                 }
             };
         }
@@ -975,6 +992,18 @@ mod tests {
         }
     }
 
+    /// A loop that never leaves native code.
+    fn native_loop(a: &mut Assembler) {
+        a.li(T0, 1000);
+        a.label("loop");
+        a.addi(A0, A0, 1);
+        a.addi(A1, A1, 2);
+        a.addi(T0, T0, -1);
+        a.bnez(T0, "loop");
+        a.label("end");
+        a.j("end");
+    }
+
     /// A loop whose body mixes native code with a CSR read, which only the
     /// interpreter runs.
     fn csr_loop(a: &mut Assembler) {
@@ -1013,6 +1042,25 @@ mod tests {
         assert_same(&reference, &cpu);
         assert_eq!(cpu.pc(), csr_read);
         assert_eq!(cpu.reg(10), 5);
+    }
+
+    #[test]
+    fn a_watch_stops_a_chain_of_native_blocks_between_two_of_them() {
+        let mut reference = load(native_loop);
+        let mut cpu = load(native_loop);
+        let head = BASE + 4;
+        let mut jit = Jit::new();
+        let mut seen = 0;
+        let taken = jit.run_watched(&mut cpu, 10_000, &mut |cpu| {
+            seen += u64::from(cpu.pc() == head);
+            seen == 7
+        });
+        for _ in 0..taken {
+            reference.step_hart();
+        }
+        assert_same(&reference, &cpu);
+        assert_eq!((cpu.pc(), cpu.reg(10)), (head, 7));
+        assert_eq!(jit.stats().interpreted_steps, 0);
     }
 
     #[test]

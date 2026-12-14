@@ -320,11 +320,36 @@ impl Jit {
     /// Take exactly `steps` hart steps, as `steps` calls to
     /// [`Cpu::step_hart`] would.
     pub fn run(&mut self, cpu: &mut Cpu, steps: u64) {
+        self.run_watched(cpu, steps, &mut |_| false);
+    }
+
+    /// Like [`Jit::run`], but calls `watch` each time control is back in the
+    /// runtime: before every run of translated blocks and before every step
+    /// the interpreter takes. Returning true stops the run before the next
+    /// step. Returns the steps taken.
+    ///
+    /// `watch` may read the guest and feed the UART. It must not change
+    /// privilege, paging or interrupt state.
+    pub fn run_watched(
+        &mut self,
+        cpu: &mut Cpu,
+        steps: u64,
+        watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> u64 {
         let mut left = steps;
         while left > 0 {
-            let (retired, interpret) = self.run_block(cpu, left);
+            if watch(cpu) {
+                break;
+            }
+            let (retired, interpret, stopped) = self.run_block(cpu, left, watch);
             left -= retired;
+            if stopped {
+                break;
+            }
             if interpret && left > 0 {
+                if retired > 0 && watch(cpu) {
+                    break;
+                }
                 cpu.step_hart();
                 self.stats.interpreted_steps += 1;
                 if cpu.take_code_fence() {
@@ -333,20 +358,32 @@ impl Jit {
                 left -= 1;
             }
         }
+        steps - left
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    fn run_block(&mut self, _cpu: &mut Cpu, _budget: u64) -> (u64, bool) {
-        (0, true)
+    fn run_block(
+        &mut self,
+        _cpu: &mut Cpu,
+        _budget: u64,
+        _watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> (u64, bool, bool) {
+        (0, true, false)
     }
 
     /// Run translated blocks from the PC for as long as that is exact,
-    /// going straight from one block to the next. Returns the steps taken
-    /// and whether the next step belongs to the interpreter.
+    /// going straight from one block to the next. Returns the steps taken,
+    /// whether the next step belongs to the interpreter and whether
+    /// `watch` asked to stop between two blocks.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn run_block(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, bool) {
+    fn run_block(
+        &mut self,
+        cpu: &mut Cpu,
+        budget: u64,
+        watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> (u64, bool, bool) {
         let Some(mut physical) = cpu.block_entry() else {
-            return (0, true);
+            return (0, true, false);
         };
         // Native code changes no privilege, paging or interrupt state
         // except the timer line, so these hold for the whole chain.
@@ -358,10 +395,10 @@ impl Jit {
             let pc = cpu.pc();
             let block = self.lookup(cpu, (pc, physical));
             let Some(code) = block.code.as_ref().filter(|_| !block.device_first.get()) else {
-                return (total, true);
+                return (total, true, false);
             };
             if block.len > budget - total || !timer_steady(cpu, block.len) {
-                return (total, true);
+                return (total, true, false);
             }
             let mut context = Context {
                 next_pc: pc,
@@ -391,7 +428,7 @@ impl Jit {
             }
             self.stats.exits[exit.index()] += 1;
             if retired == 0 {
-                return (total, true);
+                return (total, true, false);
             }
             cpu.finish_block(context.next_pc, retired);
             self.stats.block_runs += 1;
@@ -401,17 +438,20 @@ impl Jit {
                 exit,
                 Exit::BranchTaken | Exit::BranchNotTaken | Exit::Jump | Exit::End
             ) {
-                return (total, exit.needs_interpreter());
+                return (total, exit.needs_interpreter(), false);
             }
             if total == budget || cpu.clint.timer_pending() != timer {
-                return (total, false);
+                return (total, false, false);
+            }
+            if watch(cpu) {
+                return (total, false, true);
             }
             physical = if fetch_bare {
                 cpu.pc()
             } else {
                 match cpu.block_entry() {
                     Some(physical) => physical,
-                    None => return (total, true),
+                    None => return (total, true, false),
                 }
             };
         }
@@ -950,5 +990,89 @@ mod tests {
             jit.run(&mut cpu, steps);
             assert_same(&reference, &cpu);
         }
+    }
+
+    /// A loop that never leaves native code.
+    fn native_loop(a: &mut Assembler) {
+        a.li(T0, 1000);
+        a.label("loop");
+        a.addi(A0, A0, 1);
+        a.addi(A1, A1, 2);
+        a.addi(T0, T0, -1);
+        a.bnez(T0, "loop");
+        a.label("end");
+        a.j("end");
+    }
+
+    /// A loop whose body mixes native code with a CSR read, which only the
+    /// interpreter runs.
+    fn csr_loop(a: &mut Assembler) {
+        a.li(T0, 1000);
+        a.label("loop");
+        a.addi(A0, A0, 1);
+        a.csrr(A1, 0x340);
+        a.addi(T0, T0, -1);
+        a.bnez(T0, "loop");
+        a.label("end");
+        a.j("end");
+    }
+
+    #[test]
+    fn a_watch_that_stops_at_once_takes_no_steps() {
+        let mut cpu = load(csr_loop);
+        let taken = Jit::new().run_watched(&mut cpu, 100, &mut |_| true);
+        assert_eq!(taken, 0);
+        assert_eq!(cpu.pc(), BASE);
+    }
+
+    #[test]
+    fn a_watch_stops_the_run_at_the_same_pc_the_interpreter_reaches() {
+        let mut reference = load(csr_loop);
+        let mut cpu = load(csr_loop);
+        let csr_read = BASE + 8;
+        let mut jit = Jit::new();
+        let mut seen = 0;
+        let taken = jit.run_watched(&mut cpu, 10_000, &mut |cpu| {
+            seen += u64::from(cpu.pc() == csr_read);
+            seen == 5
+        });
+        for _ in 0..taken {
+            reference.step_hart();
+        }
+        assert_same(&reference, &cpu);
+        assert_eq!(cpu.pc(), csr_read);
+        assert_eq!(cpu.reg(10), 5);
+    }
+
+    #[test]
+    fn a_watch_stops_a_chain_of_native_blocks_between_two_of_them() {
+        let mut reference = load(native_loop);
+        let mut cpu = load(native_loop);
+        let head = BASE + 4;
+        let mut jit = Jit::new();
+        let mut seen = 0;
+        let taken = jit.run_watched(&mut cpu, 10_000, &mut |cpu| {
+            seen += u64::from(cpu.pc() == head);
+            seen == 7
+        });
+        for _ in 0..taken {
+            reference.step_hart();
+        }
+        assert_same(&reference, &cpu);
+        assert_eq!((cpu.pc(), cpu.reg(10)), (head, 7));
+        assert_eq!(jit.stats().interpreted_steps, 0);
+    }
+
+    #[test]
+    fn the_watch_runs_before_each_interpreted_step() {
+        let mut cpu = load(csr_loop);
+        let mut jit = Jit::new();
+        let mut calls = 0;
+        let taken = jit.run_watched(&mut cpu, 400, &mut |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(taken, 400);
+        assert!(calls >= jit.stats().interpreted_steps, "{calls}");
     }
 }

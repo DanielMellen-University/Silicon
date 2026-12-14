@@ -70,6 +70,28 @@ fn informational_commands_print_the_same_on_both_paths() {
 }
 
 #[test]
+fn traps_and_faults_return_to_the_console_on_both_paths() {
+    let printed = run_script(&["trap", "fault", "protect", "info", "trap", "info"]);
+    assert!(
+        printed[0].contains("breakpoint (cause 3)"),
+        "{}",
+        printed[0]
+    );
+    assert!(
+        printed[1].contains("load page fault (cause 13)"),
+        "{}",
+        printed[1]
+    );
+    assert!(
+        printed[2].contains("store page fault (cause 15)"),
+        "{}",
+        printed[2]
+    );
+    assert!(printed[3].contains("traps taken: 3"), "{}", printed[3]);
+    assert!(printed[5].contains("traps taken: 4"), "{}", printed[5]);
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

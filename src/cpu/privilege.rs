@@ -222,7 +222,7 @@ impl Csrs {
         Some((to, entry, cause))
     }
 
-    fn read(&self, number: u32) -> Option<u64> {
+    pub(super) fn read(&self, number: u32) -> Option<u64> {
         Some(match number {
             0x100 => (self.status & S_FIELDS) | UXL64,
             0x105 => self.stvec,

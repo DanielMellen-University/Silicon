@@ -148,6 +148,12 @@ impl Cpu {
         self.pc
     }
 
+    /// Value of a control register the hart implements, read without the
+    /// side effects or privilege checks of a CSR instruction.
+    pub fn csr(&self, number: u32) -> Option<u64> {
+        self.csrs.read(number)
+    }
+
     pub fn reg(&self, index: usize) -> u64 {
         self.registers[index]
     }
@@ -660,6 +666,16 @@ mod tests {
         cpu.memory
             .write(address, &instruction.to_le_bytes())
             .unwrap();
+    }
+
+    #[test]
+    fn csr_reads_show_implemented_registers_only() {
+        let mut cpu = Cpu::new(64, 0);
+        emit(&mut cpu, 0, csr_word(0x340, 1, 5, 0));
+        cpu.set_reg(5, 0x1234);
+        cpu.step().unwrap();
+        assert_eq!(cpu.csr(0x340), Some(0x1234));
+        assert_eq!(cpu.csr(0x7ff), None);
     }
 
     fn csr_word(csr: u32, op: u32, source: u32, destination: u32) -> u32 {

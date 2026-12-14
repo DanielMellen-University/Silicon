@@ -10,6 +10,8 @@
 
 use std::fmt;
 
+pub mod random;
+
 use crate::cpu::Cpu;
 use crate::jit::{Jit, Stats};
 

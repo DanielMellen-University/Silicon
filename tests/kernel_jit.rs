@@ -92,6 +92,22 @@ fn traps_and_faults_return_to_the_console_on_both_paths() {
 }
 
 #[test]
+fn paging_commands_agree_on_both_paths() {
+    let printed = run_script(&["vm", "vm", "protect", "vm"]);
+    assert!(printed[0].contains("paging: sv39"), "{}", printed[0]);
+    assert!(printed[0].contains("wrote 1"), "{}", printed[0]);
+    assert!(printed[1].contains("wrote 2"), "{}", printed[1]);
+    assert!(printed[2].contains("store page fault"), "{}", printed[2]);
+}
+
+#[test]
+fn sleep_waits_for_the_same_ticks_on_both_paths() {
+    let printed = run_script(&["sleep", "sleep 3", "ticks", "uptime", "sleep 2", "ticks"]);
+    assert_ne!(printed[2], printed[5]);
+    assert_ne!(printed[3], "");
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

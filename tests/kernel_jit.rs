@@ -152,6 +152,53 @@ fn difftest_finds_no_difference_while_the_kernel_idles_through_ticks() {
     }
 }
 
+/// Run the kernel on both paths in chunks of `chunk` steps, typing each
+/// line of `script` into both UARTs when the run reaches its step count,
+/// and compare everything after every chunk. Returns the UART output.
+fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64) -> String {
+    let (mut reference, mut cpu) = (boot_cpu(), boot_cpu());
+    let mut jit = silicon::jit::Jit::new();
+    let (mut want, mut got) = (Vec::new(), Vec::new());
+    for start in (0..total).step_by(chunk as usize) {
+        for (at, text) in script {
+            if (start..start + chunk).contains(at) {
+                assert_eq!(reference.uart.push_input_bytes(text.as_bytes()), text.len());
+                assert_eq!(cpu.uart.push_input_bytes(text.as_bytes()), text.len());
+            }
+        }
+        for _ in 0..chunk {
+            reference.step_hart();
+        }
+        jit.run(&mut cpu, chunk);
+        want.extend(reference.uart.drain_output());
+        got.extend(cpu.uart.drain_output());
+        let found = differences(&reference, &cpu);
+        assert!(
+            found.is_empty(),
+            "step {}: {}",
+            start + chunk,
+            found.join("; ")
+        );
+        assert_eq!(got, want, "step {}", start + chunk);
+    }
+    String::from_utf8(want).unwrap()
+}
+
+#[test]
+fn commands_typed_at_fixed_steps_leave_both_paths_in_the_same_state() {
+    let script = [
+        (40_000, "info\n"),
+        (60_000, "sleep 2\n"),
+        (120_000, "trap\n"),
+        (130_000, "fault\n"),
+        (140_000, "vm\n"),
+    ];
+    let output = lockstep(&script, 180_000, 997);
+    assert!(output.contains("traps taken: 0"), "{output}");
+    assert!(output.contains("back from fault"), "{output}");
+    assert!(output.contains("wrote 1"), "{output}");
+}
+
 #[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();

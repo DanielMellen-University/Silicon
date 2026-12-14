@@ -255,6 +255,35 @@ fn seeded_command_scripts_agree_on_both_paths() {
 }
 
 #[test]
+fn single_steps_around_each_timer_interrupt_agree() {
+    let handler = silicon::kernel::program().label("machine_trap").unwrap();
+    let mut probe = boot_cpu();
+    let mut entries = Vec::new();
+    for step in 1..=9 * TIMER_INTERVAL {
+        probe.step_hart();
+        if probe.pc() == handler {
+            entries.push(step);
+        }
+    }
+    assert!(entries.len() >= 2, "{entries:?}");
+    for entry in entries {
+        let (mut reference, mut cpu) = (boot_cpu(), boot_cpu());
+        let mut jit = silicon::jit::Jit::new();
+        let start = entry - 40;
+        for _ in 0..start {
+            reference.step_hart();
+        }
+        jit.run(&mut cpu, start);
+        for step in start..entry + 40 {
+            reference.step_hart();
+            jit.run(&mut cpu, 1);
+            let found = differences(&reference, &cpu);
+            assert!(found.is_empty(), "step {}: {}", step + 1, found.join("; "));
+        }
+    }
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

@@ -3,7 +3,7 @@
 
 use silicon::cpu::Privilege;
 use silicon::difftest::{Rng, compare_paths, differences};
-use silicon::jit::Exit;
+use silicon::jit::{Exit, Jit};
 use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL, boot_cpu};
 
 const NATIVE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -156,9 +156,8 @@ fn difftest_finds_no_difference_while_the_kernel_idles_through_ticks() {
 /// Run the kernel on both paths in chunks of `chunk` steps, typing each
 /// line of `script` into both UARTs when the run reaches its step count,
 /// and compare everything after every chunk. Returns the UART output.
-fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64) -> String {
+fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64, mut jit: Jit) -> String {
     let (mut reference, mut cpu) = (boot_cpu(), boot_cpu());
-    let mut jit = silicon::jit::Jit::new();
     let (mut want, mut got) = (Vec::new(), Vec::new());
     for start in (0..total).step_by(chunk as usize) {
         for (at, text) in script {
@@ -195,7 +194,7 @@ fn commands_typed_at_fixed_steps_leave_both_paths_in_the_same_state() {
         (130_000, "fault\n"),
         (140_000, "vm\n"),
     ];
-    let output = lockstep(&script, 180_000, 997);
+    let output = lockstep(&script, 180_000, 997, Jit::new());
     assert!(output.contains("traps taken: 0"), "{output}");
     assert!(output.contains("back from fault"), "{output}");
     assert!(output.contains("wrote 1"), "{output}");
@@ -215,7 +214,7 @@ fn each_timer_interrupt_lands_on_the_same_step() {
     assert!(entries.len() >= 3, "{entries:?}");
     for entry in entries {
         let mut cpu = boot_cpu();
-        let mut jit = silicon::jit::Jit::new();
+        let mut jit = Jit::new();
         jit.run(&mut cpu, entry - 1);
         assert_ne!(cpu.pc(), handler, "step {}", entry - 1);
         jit.run(&mut cpu, 1);
@@ -250,7 +249,7 @@ fn seeded_command_scripts_agree_on_both_paths() {
             script.push((at, rng.pick(&COMMANDS)));
         }
         let chunk = 100 + u64::from(rng.below(1500));
-        let output = lockstep(&script, at + 40_000, chunk);
+        let output = lockstep(&script, at + 40_000, chunk, Jit::new());
         assert!(output.starts_with("Silicon tiny kernel"), "seed {seed}");
     }
 }
@@ -269,7 +268,7 @@ fn single_steps_around_each_timer_interrupt_agree() {
     assert!(entries.len() >= 2, "{entries:?}");
     for entry in entries {
         let (mut reference, mut cpu) = (boot_cpu(), boot_cpu());
-        let mut jit = silicon::jit::Jit::new();
+        let mut jit = Jit::new();
         let start = entry - 40;
         for _ in 0..start {
             reference.step_hart();
@@ -305,6 +304,20 @@ fn the_kernel_mostly_runs_native_and_leaves_native_code_for_traps_and_devices() 
         jit.jit_stats().is_some() && stats.translated > 20,
         "{stats:?}"
     );
+}
+
+#[test]
+fn a_tiny_block_cache_keeps_the_kernel_exact() {
+    let script = [
+        (40_000, "sleep 2\n"),
+        (90_000, "vm\n"),
+        (110_000, "fault\n"),
+    ];
+    for capacity in [1, 3, 17] {
+        let jit = Jit::with_capacity(capacity);
+        let output = lockstep(&script, 140_000, 1013, jit);
+        assert!(output.contains("slept 2 ticks"), "capacity {capacity}");
+    }
 }
 
 #[test]

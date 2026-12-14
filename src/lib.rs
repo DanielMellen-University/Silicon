@@ -5,7 +5,8 @@
 //! PLIC interrupt devices, a UART and an optional virtio disk. Use
 //! [`cpu::Cpu::from_elf`] for static ELF executables. [`kernel`] holds
 //! Silicon's own tiny kernel and a runner that boots it. [`jit`] runs
-//! straight-line blocks as native x86-64 code with the same results.
+//! straight-line blocks as native x86-64 code with the same results, and
+//! [`difftest`] checks that claim by running guests on both paths.
 //!
 //! ```
 //! use silicon::cpu::Cpu;

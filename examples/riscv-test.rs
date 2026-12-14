@@ -75,8 +75,8 @@ fn main() -> ExitCode {
                 .with_misaligned_data();
             run(&mut cpu, MAX_STEPS)?;
             if both {
-                let name = path.to_string_lossy();
-                println!("{}", compare(&name, &bytes)?);
+                let name = "riscv-test";
+                println!("{}", compare(name, &bytes)?);
             }
             Ok(())
         });

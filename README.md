@@ -158,6 +158,27 @@ On a terminal, keys go straight to the kernel and Ctrl-D leaves.
 steps until the kernel waits for input or halts, and `take_output` returns
 what it printed. `tests/kernel_console.rs` drives the console this way.
 
+### Boot the kernel on the JIT
+
+Add `--jit` to run the same kernel through the JIT, and `--stats` to see
+on stderr how much of it ran as native code:
+
+```sh
+cargo run --example kernel -- --jit --stats
+printf 'sleep 3\nticks\nhalt\n' | cargo run --example kernel -- --jit
+```
+
+From Rust, `Machine::boot_jit()` is `Machine::boot()` with `run` taking its
+steps on the JIT, and `Machine::jit_stats()` returns the counters. The
+output is the same bytes, the timer interrupts land on the same
+instructions and every register, CSR and RAM word matches after every
+number of steps. `Jit::run_watched` is what makes that exact: it hands
+control back before each interpreted step and between blocks, so the host
+queues a key and notices the idle poll or halt loop at the same step as the
+interpreter loop does. `tests/kernel_jit.rs` checks the boot message,
+timer ticks, every console command, typed input and the state after every
+chunk on both paths, including runs with a tiny block cache.
+
 ## JIT
 
 On x86-64 Linux, `jit::Jit::run(&mut cpu, steps)` takes the same hart

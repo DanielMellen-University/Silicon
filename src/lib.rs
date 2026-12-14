@@ -20,6 +20,7 @@
 pub mod asm;
 pub mod clint;
 pub mod cpu;
+pub mod difftest;
 pub mod elf;
 pub mod jit;
 pub mod kernel;

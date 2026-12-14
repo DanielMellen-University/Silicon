@@ -4,6 +4,7 @@
 //! ```sh
 //! cargo run --example kernel
 //! cargo run --example kernel -- --jit
+//! cargo run --example kernel -- --jit --stats
 //! printf 'help\nuptime\nhalt\n' | cargo run --example kernel
 //! ```
 //!
@@ -40,6 +41,20 @@ impl Drop for RawTerminal {
     }
 }
 
+/// What the JIT did, on stderr so the console output stays clean.
+fn report(machine: &Machine) {
+    if let Some(stats) = machine.jit_stats() {
+        eprintln!(
+            "jit: {} native steps, {} interpreted, {:.1}% native, {} blocks, {:.1}% cache hits",
+            stats.native_steps,
+            stats.interpreted_steps,
+            100.0 * stats.native_share(),
+            stats.translated,
+            100.0 * stats.hit_rate(),
+        );
+    }
+}
+
 fn main() -> io::Result<()> {
     let stdin = io::stdin();
     let raw = stdin.is_terminal().then(RawTerminal::enter).flatten();
@@ -47,13 +62,26 @@ fn main() -> io::Result<()> {
     if raw.is_some() {
         eprint!("Press Ctrl-D to leave.{newline}");
     }
-    let jit = std::env::args().skip(1).any(|arg| arg == "--jit");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (jit, stats) = (
+        args.iter().any(|arg| arg == "--jit"),
+        args.iter().any(|arg| arg == "--stats"),
+    );
     let mut machine = if jit {
         Machine::boot_jit()
     } else {
         Machine::boot()
     };
-    let mut input = stdin.lock();
+    let result = console(&mut machine, newline);
+    if stats {
+        report(&machine);
+    }
+    result
+}
+
+/// Run the kernel until it halts or the input ends.
+fn console(machine: &mut Machine, newline: &str) -> io::Result<()> {
+    let mut input = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     loop {
         let stop = machine.run(STEP_BUDGET);

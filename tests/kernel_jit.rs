@@ -2,7 +2,7 @@
 //! interpreter: same console output, same timer ticks, same machine state.
 
 use silicon::cpu::Privilege;
-use silicon::difftest::{compare_paths, differences};
+use silicon::difftest::{Rng, compare_paths, differences};
 use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL, boot_cpu};
 
 const NATIVE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -162,8 +162,9 @@ fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64) -> String {
     for start in (0..total).step_by(chunk as usize) {
         for (at, text) in script {
             if (start..start + chunk).contains(at) {
-                assert_eq!(reference.uart.push_input_bytes(text.as_bytes()), text.len());
-                assert_eq!(cpu.uart.push_input_bytes(text.as_bytes()), text.len());
+                // A full receive FIFO drops the rest, on both paths alike.
+                let accepted = reference.uart.push_input_bytes(text.as_bytes());
+                assert_eq!(cpu.uart.push_input_bytes(text.as_bytes()), accepted);
             }
         }
         for _ in 0..chunk {
@@ -219,6 +220,37 @@ fn each_timer_interrupt_lands_on_the_same_step() {
         jit.run(&mut cpu, 1);
         assert_eq!(cpu.pc(), handler, "step {entry}");
         assert_eq!(cpu.csr(0x342), Some(1 << 63 | 7), "mcause at step {entry}");
+    }
+}
+
+const COMMANDS: [&str; 12] = [
+    "help\n",
+    "echo seeded\n",
+    "uptime\n",
+    "ticks\n",
+    "info\n",
+    "sleep 1\n",
+    "trap\n",
+    "fault\n",
+    "vm\n",
+    "protect\n",
+    "echp\u{8}o x\n",
+    "nope\n",
+];
+
+#[test]
+fn seeded_command_scripts_agree_on_both_paths() {
+    for seed in 1..=10 {
+        let mut rng = Rng::new(seed);
+        let mut at = 30_000;
+        let mut script = Vec::new();
+        for _ in 0..5 {
+            at += 4_000 + u64::from(rng.below(30_000));
+            script.push((at, rng.pick(&COMMANDS)));
+        }
+        let chunk = 100 + u64::from(rng.below(1500));
+        let output = lockstep(&script, at + 40_000, chunk);
+        assert!(output.starts_with("Silicon tiny kernel"), "seed {seed}");
     }
 }
 

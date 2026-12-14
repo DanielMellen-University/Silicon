@@ -2,13 +2,21 @@
 //! interpreter: same console output, same timer ticks, same machine state.
 
 use silicon::cpu::Privilege;
-use silicon::kernel::{Machine, STEP_BUDGET, Stop};
+use silicon::difftest::differences;
+use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
 
 const NATIVE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
 /// The kernel booted on the interpreter and on the JIT.
 fn pair() -> (Machine, Machine) {
     (Machine::boot(), Machine::boot_jit())
+}
+
+/// Fail if the two machines differ in registers, pc, privilege, control
+/// registers, `mtime` or RAM.
+fn assert_same_state(reference: &Machine, jit: &Machine, context: &str) {
+    let found = differences(reference.cpu(), jit.cpu());
+    assert!(found.is_empty(), "{context}: {}", found.join("; "));
 }
 
 #[test]
@@ -26,4 +34,26 @@ fn the_boot_message_is_the_same_on_both_paths() {
     assert_eq!(jit.cpu().privilege(), reference.cpu().privilege());
     let stats = jit.jit_stats().unwrap();
     assert_eq!(stats.native_steps > 0, NATIVE, "{stats:?}");
+    assert_same_state(&reference, &jit, "after boot");
+}
+
+#[test]
+fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
+    let (mut reference, mut jit) = pair();
+    for machine in [&mut reference, &mut jit] {
+        assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+        machine.send("sleep 12\n");
+    }
+    let steps = 5 * TIMER_INTERVAL + 321;
+    assert_eq!(reference.run(steps), Stop::StepLimit);
+    assert_eq!(jit.run(steps), Stop::StepLimit);
+    assert!(reference.ticks() >= 4, "{} ticks", reference.ticks());
+    assert_eq!(jit.ticks(), reference.ticks());
+    assert_same_state(&reference, &jit, "five ticks in");
+    assert_eq!(reference.run(STEP_BUDGET), Stop::WaitingForInput);
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    assert!(reference.ticks() >= 12, "{} ticks", reference.ticks());
+    assert_eq!(jit.ticks(), reference.ticks());
+    assert_eq!(jit.take_output(), reference.take_output());
+    assert_same_state(&reference, &jit, "twelve ticks in");
 }

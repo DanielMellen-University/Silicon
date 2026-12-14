@@ -108,6 +108,23 @@ fn sleep_waits_for_the_same_ticks_on_both_paths() {
 }
 
 #[test]
+fn halt_stops_both_paths_at_the_same_state() {
+    let (mut reference, mut jit) = pair();
+    for machine in [&mut reference, &mut jit] {
+        machine.send("sleep 2\nhalt\n");
+    }
+    assert_eq!(reference.run(STEP_BUDGET), Stop::Halted);
+    assert_eq!(jit.run(STEP_BUDGET), Stop::Halted);
+    let (want, got) = (reference.take_output(), jit.take_output());
+    assert!(want.ends_with("halted\n"), "{want}");
+    assert_eq!(got, want);
+    assert_same_state(&reference, &jit, "halted");
+    assert_eq!(jit.run(1000), Stop::Halted);
+    assert_eq!(reference.run(1000), Stop::Halted);
+    assert_same_state(&reference, &jit, "still halted");
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

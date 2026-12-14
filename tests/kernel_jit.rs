@@ -125,6 +125,23 @@ fn halt_stops_both_paths_at_the_same_state() {
 }
 
 #[test]
+fn keys_typed_one_at_a_time_give_the_same_run() {
+    let (mut reference, mut jit) = pair();
+    let typed = "echo hi\n\u{8}\u{7f}sleep 1\nuptime\n";
+    let (mut want, mut got) = (String::new(), String::new());
+    for byte in typed.bytes() {
+        for machine in [&mut reference, &mut jit] {
+            machine.send([byte]);
+            assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+        }
+        want += &reference.take_output();
+        got += &jit.take_output();
+    }
+    assert_eq!(got, want);
+    assert_same_state(&reference, &jit, "after typing");
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

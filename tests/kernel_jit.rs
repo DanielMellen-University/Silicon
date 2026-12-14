@@ -3,6 +3,7 @@
 
 use silicon::cpu::Privilege;
 use silicon::difftest::{Rng, compare_paths, differences};
+use silicon::jit::Exit;
 use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL, boot_cpu};
 
 const NATIVE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -281,6 +282,29 @@ fn single_steps_around_each_timer_interrupt_agree() {
             assert!(found.is_empty(), "step {}: {}", step + 1, found.join("; "));
         }
     }
+}
+
+#[test]
+fn the_kernel_mostly_runs_native_and_leaves_native_code_for_traps_and_devices() {
+    if !NATIVE {
+        return;
+    }
+    let mut jit = Machine::boot_jit();
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    jit.send("sleep 3\ntrap\nfault\nvm\n");
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    let stats = jit.jit_stats().unwrap();
+    assert!(stats.native_share() > 0.9, "{stats:?}");
+    assert!(stats.exits(Exit::Device) > 100, "{stats:?}");
+    assert!(stats.exits(Exit::Unsupported) > 20, "{stats:?}");
+    assert_eq!(stats.exits(Exit::Fault), 1, "{stats:?}");
+    assert!(stats.hit_rate() > 0.95, "{stats:?}");
+    assert!(stats.trap_exits() > 0, "{stats:?}");
+    assert!(stats.flushes > 0, "{stats:?}");
+    assert!(
+        jit.jit_stats().is_some() && stats.translated > 20,
+        "{stats:?}"
+    );
 }
 
 #[test]

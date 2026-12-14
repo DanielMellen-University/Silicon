@@ -19,6 +19,28 @@ fn assert_same_state(reference: &Machine, jit: &Machine, context: &str) {
     assert!(found.is_empty(), "{context}: {}", found.join("; "));
 }
 
+/// Type each line on both machines and require the same output and the
+/// same state after every one. Returns what the interpreter printed.
+fn run_script(lines: &[&str]) -> Vec<String> {
+    let (mut reference, mut jit) = pair();
+    for machine in [&mut reference, &mut jit] {
+        assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+        machine.take_output();
+    }
+    let mut printed = Vec::new();
+    for line in lines {
+        for machine in [&mut reference, &mut jit] {
+            machine.send(format!("{line}\n"));
+            assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput, "{line}");
+        }
+        let (want, got) = (reference.take_output(), jit.take_output());
+        assert_eq!(got, want, "output of {line:?}");
+        assert_same_state(&reference, &jit, line);
+        printed.push(want);
+    }
+    printed
+}
+
 #[test]
 fn the_boot_message_is_the_same_on_both_paths() {
     let (mut reference, mut jit) = pair();
@@ -35,6 +57,16 @@ fn the_boot_message_is_the_same_on_both_paths() {
     let stats = jit.jit_stats().unwrap();
     assert_eq!(stats.native_steps > 0, NATIVE, "{stats:?}");
     assert_same_state(&reference, &jit, "after boot");
+}
+
+#[test]
+fn informational_commands_print_the_same_on_both_paths() {
+    let printed = run_script(&["help", "echo hello", "uptime", "ticks", "info", "nope"]);
+    assert!(printed[0].contains("commands:"));
+    assert_eq!(printed[1], "echo hello\nhello\n> ");
+    assert!(printed[2].starts_with("uptime\n"));
+    assert!(printed[4].contains("mode"), "{}", printed[4]);
+    assert!(printed[5].contains("unknown command: nope"));
 }
 
 #[test]

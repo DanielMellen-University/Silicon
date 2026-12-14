@@ -1,8 +1,9 @@
-//! Boot Silicon's own kernel on the interpreter with its UART on this
-//! terminal.
+//! Boot Silicon's own kernel with its UART on this terminal. It runs on the
+//! interpreter, or on the JIT with `--jit`.
 //!
 //! ```sh
 //! cargo run --example kernel
+//! cargo run --example kernel -- --jit
 //! printf 'help\nuptime\nhalt\n' | cargo run --example kernel
 //! ```
 //!
@@ -46,7 +47,12 @@ fn main() -> io::Result<()> {
     if raw.is_some() {
         eprint!("Press Ctrl-D to leave.{newline}");
     }
-    let mut machine = Machine::boot();
+    let jit = std::env::args().skip(1).any(|arg| arg == "--jit");
+    let mut machine = if jit {
+        Machine::boot_jit()
+    } else {
+        Machine::boot()
+    };
     let mut input = stdin.lock();
     let mut stdout = io::stdout().lock();
     loop {

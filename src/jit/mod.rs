@@ -320,11 +320,33 @@ impl Jit {
     /// Take exactly `steps` hart steps, as `steps` calls to
     /// [`Cpu::step_hart`] would.
     pub fn run(&mut self, cpu: &mut Cpu, steps: u64) {
+        self.run_watched(cpu, steps, &mut |_| false);
+    }
+
+    /// Like [`Jit::run`], but calls `watch` each time control is back in the
+    /// runtime: before every run of translated blocks and before every step
+    /// the interpreter takes. Returning true stops the run before the next
+    /// step. Returns the steps taken.
+    ///
+    /// `watch` may read the guest and feed the UART. It must not change
+    /// privilege, paging or interrupt state.
+    pub fn run_watched(
+        &mut self,
+        cpu: &mut Cpu,
+        steps: u64,
+        watch: &mut dyn FnMut(&mut Cpu) -> bool,
+    ) -> u64 {
         let mut left = steps;
         while left > 0 {
+            if watch(cpu) {
+                break;
+            }
             let (retired, interpret) = self.run_block(cpu, left);
             left -= retired;
             if interpret && left > 0 {
+                if retired > 0 && watch(cpu) {
+                    break;
+                }
                 cpu.step_hart();
                 self.stats.interpreted_steps += 1;
                 if cpu.take_code_fence() {
@@ -333,6 +355,7 @@ impl Jit {
                 left -= 1;
             }
         }
+        steps - left
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -950,5 +973,58 @@ mod tests {
             jit.run(&mut cpu, steps);
             assert_same(&reference, &cpu);
         }
+    }
+
+    /// A loop whose body mixes native code with a CSR read, which only the
+    /// interpreter runs.
+    fn csr_loop(a: &mut Assembler) {
+        a.li(T0, 1000);
+        a.label("loop");
+        a.addi(A0, A0, 1);
+        a.csrr(A1, 0x340);
+        a.addi(T0, T0, -1);
+        a.bnez(T0, "loop");
+        a.label("end");
+        a.j("end");
+    }
+
+    #[test]
+    fn a_watch_that_stops_at_once_takes_no_steps() {
+        let mut cpu = load(csr_loop);
+        let taken = Jit::new().run_watched(&mut cpu, 100, &mut |_| true);
+        assert_eq!(taken, 0);
+        assert_eq!(cpu.pc(), BASE);
+    }
+
+    #[test]
+    fn a_watch_stops_the_run_at_the_same_pc_the_interpreter_reaches() {
+        let mut reference = load(csr_loop);
+        let mut cpu = load(csr_loop);
+        let csr_read = BASE + 8;
+        let mut jit = Jit::new();
+        let mut seen = 0;
+        let taken = jit.run_watched(&mut cpu, 10_000, &mut |cpu| {
+            seen += u64::from(cpu.pc() == csr_read);
+            seen == 5
+        });
+        for _ in 0..taken {
+            reference.step_hart();
+        }
+        assert_same(&reference, &cpu);
+        assert_eq!(cpu.pc(), csr_read);
+        assert_eq!(cpu.reg(10), 5);
+    }
+
+    #[test]
+    fn the_watch_runs_before_each_interpreted_step() {
+        let mut cpu = load(csr_loop);
+        let mut jit = Jit::new();
+        let mut calls = 0;
+        let taken = jit.run_watched(&mut cpu, 400, &mut |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(taken, 400);
+        assert!(calls >= jit.stats().interpreted_steps, "{calls}");
     }
 }

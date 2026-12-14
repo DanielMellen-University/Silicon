@@ -2,8 +2,8 @@
 //! interpreter: same console output, same timer ticks, same machine state.
 
 use silicon::cpu::Privilege;
-use silicon::difftest::differences;
-use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL};
+use silicon::difftest::{compare_paths, differences};
+use silicon::kernel::{Machine, STEP_BUDGET, Stop, TIMER_INTERVAL, boot_cpu};
 
 const NATIVE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
@@ -139,6 +139,17 @@ fn keys_typed_one_at_a_time_give_the_same_run() {
     }
     assert_eq!(got, want);
     assert_same_state(&reference, &jit, "after typing");
+}
+
+#[test]
+fn difftest_finds_no_difference_while_the_kernel_idles_through_ticks() {
+    let steps = 14 * TIMER_INTERVAL;
+    for seed in 1..=4 {
+        let report = compare_paths("kernel idle", seed, steps, 1500, &boot_cpu)
+            .unwrap_or_else(|mismatch| panic!("{mismatch}"));
+        assert_eq!(report.steps, steps);
+        assert_eq!(report.jit.native_steps > 0, NATIVE, "{:?}", report.jit);
+    }
 }
 
 #[test]

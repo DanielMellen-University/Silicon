@@ -21,7 +21,7 @@ pub const HANDLER: u64 = 0x400;
 /// Instructions in a program.
 pub const LEN: usize = 256;
 
-const EDGES: [u64; 10] = [
+const EDGES: [u64; 14] = [
     0,
     1,
     u64::MAX,
@@ -32,6 +32,10 @@ const EDGES: [u64; 10] = [
     0xffff_ffff,
     0xffff_ffff_8000_0000,
     0x1_0000_0000,
+    crate::clint::CLINT_BASE,
+    crate::plic::PLIC_BASE,
+    crate::uart::BASE_ADDRESS,
+    crate::virtio_blk::MMIO_BASE,
 ];
 
 /// Instructions that trap on purpose, or reach the interpreter through
@@ -57,7 +61,11 @@ pub enum Mode {
     /// No traps: arithmetic, aligned and unaligned loads and stores in the
     /// data area, branches, jumps and scratch CSR accesses.
     Plain,
-    /// As `Plain`, plus loads through wild pointers, misaligned accesses
+    /// Like `Plain` with no branches, jumps, divides or CSR accesses until
+    /// the last instruction, which jumps back to the first. The JIT sees
+    /// long blocks that run again and again from the cache.
+    Straight,
+    /// As `Plain`, plus loads and stores through wild pointers, misaligned accesses
     /// on a hart that rejects them, illegal instructions, `ecall` and
     /// `ebreak`. A handler at [`HANDLER`] skips the trapping instruction.
     Traps,
@@ -66,7 +74,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Plain, Mode::Traps, Mode::SelfModifying];
+    pub const ALL: [Mode; 4] = [
+        Mode::Plain,
+        Mode::Straight,
+        Mode::Traps,
+        Mode::SelfModifying,
+    ];
 }
 
 /// A guest the same seed always rebuilds the same way.
@@ -86,7 +99,11 @@ impl Guest {
             .map(|i| instruction(&mut rng, mode, i))
             .collect();
         let mut stream: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        stream.extend(jal(0, 0).to_le_bytes());
+        let last = match mode {
+            Mode::Straight => jal(0, -4 * (LEN as i32 - 1)),
+            _ => jal(0, 0),
+        };
+        stream.extend(last.to_le_bytes());
         let mut registers = [0; 32];
         for value in &mut registers[1..] {
             *value = match rng.below(4) {
@@ -97,7 +114,7 @@ impl Guest {
         registers[2] = DATA;
         registers[3] = BASE;
         let mut image = vec![(BASE, stream)];
-        let start = if mode == Mode::Plain {
+        let start = if matches!(mode, Mode::Plain | Mode::Straight) {
             BASE
         } else {
             let mut setup = Assembler::new(0);
@@ -127,7 +144,7 @@ impl Guest {
     /// A fresh hart with the program loaded and the registers set.
     pub fn cpu(&self) -> Cpu {
         let mut cpu = Cpu::new(RAM, self.start);
-        if self.mode != Mode::Traps && self.mode != Mode::SelfModifying {
+        if matches!(self.mode, Mode::Plain | Mode::Straight) {
             cpu = cpu.with_misaligned_data();
         }
         for (address, bytes) in &self.image {
@@ -190,11 +207,15 @@ fn instruction(rng: &mut Rng, mode: Mode, index: usize) -> u32 {
     let imm = rng.below(4096);
     let target = |rng: &mut Rng| (rng.below(LEN as u64) as i32 - index as i32) * 4;
     let arms = match mode {
-        Mode::Plain => 14,
-        Mode::Traps => 16,
-        Mode::SelfModifying => 17,
+        Mode::Plain | Mode::Straight => 14,
+        Mode::Traps => 17,
+        Mode::SelfModifying => 18,
     };
-    match rng.below(arms) {
+    let arm = match rng.below(arms) {
+        10..=13 if mode == Mode::Straight => 4,
+        arm => arm,
+    };
+    match arm {
         0..=2 => {
             let f3 = rng.below(8);
             let imm = match f3 {
@@ -234,6 +255,12 @@ fn instruction(rng: &mut Rng, mode: Mode, index: usize) -> u32 {
                 (1, 6),
                 (1, 7),
             ]);
+            // The JIT leaves divides to the interpreter, which ends a block.
+            let f3 = if mode == Mode::Straight && f7 == 1 {
+                f3 & 3
+            } else {
+                f3
+            };
             r_type(f7, rs2, rs1, f3, rd, 0x33)
         }
         7 => {
@@ -249,6 +276,11 @@ fn instruction(rng: &mut Rng, mode: Mode, index: usize) -> u32 {
                 (1, 6),
                 (1, 7),
             ]);
+            let f3 = if mode == Mode::Straight && f7 == 1 {
+                0
+            } else {
+                f3
+            };
             r_type(f7, rs2, rs1, f3, rd, 0x3b)
         }
         8 => (rng.below(1 << 20) << 12) | (rd << 7) | rng.pick(&[0x37, 0x17]),
@@ -280,6 +312,11 @@ fn instruction(rng: &mut Rng, mode: Mode, index: usize) -> u32 {
             // A load through any register: usually outside RAM.
             let offset = rng.below(2048);
             load(rng.below(7), rng.below(32), rd, offset)
+        }
+        16 => {
+            // A store through any register: devices when it holds one.
+            let offset = rng.below(2048);
+            store(rng.below(4), rng.below(32), rs2, offset)
         }
         _ => {
             let size = 1_u32 << rng.below(4);
@@ -313,6 +350,22 @@ mod tests {
         let stream = &guest.image[0].1;
         assert_eq!(stream.len(), LEN * 4);
         assert_eq!(stream[stream.len() - 4..], jal(0, 0).to_le_bytes());
+    }
+
+    #[test]
+    fn straight_programs_loop_back_to_the_start() {
+        let guest = Guest::new(1, Mode::Straight);
+        let stream = &guest.image[0].1;
+        let words: Vec<u32> = stream
+            .chunks(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert_eq!(words[LEN - 1], jal(0, -4 * (LEN as i32 - 1)));
+        assert!(
+            words[..LEN - 1]
+                .iter()
+                .all(|w| w & 0x7f != 0x63 && w & 0x7f != 0x6f)
+        );
     }
 
     #[test]

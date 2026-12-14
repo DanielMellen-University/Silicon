@@ -26,6 +26,7 @@ use crate::{
     clint::CLINT_BASE,
     cpu::Cpu,
     elf,
+    jit::{Jit, Stats},
     plic::{PLIC_BASE, PLIC_SIZE},
     uart,
 };
@@ -965,6 +966,7 @@ pub struct Machine {
     program: Program,
     input: VecDeque<u8>,
     output: Vec<u8>,
+    jit: Option<Jit>,
 }
 
 impl Default for Machine {
@@ -984,7 +986,26 @@ impl Machine {
             program,
             input: VecDeque::new(),
             output: Vec::new(),
+            jit: None,
         }
+    }
+
+    /// Like [`Machine::boot`], but [`Machine::run`] takes its steps on the JIT.
+    pub fn boot_jit() -> Self {
+        Self {
+            jit: Some(Jit::new()),
+            ..Self::boot()
+        }
+    }
+
+    /// Whether [`Machine::run`] uses the JIT.
+    pub fn uses_jit(&self) -> bool {
+        self.jit.is_some()
+    }
+
+    /// How the JIT has run the kernel so far, or `None` on the interpreter.
+    pub fn jit_stats(&self) -> Option<Stats> {
+        self.jit.as_ref().map(Jit::stats)
     }
 
     pub fn cpu(&self) -> &Cpu {
@@ -1016,6 +1037,45 @@ impl Machine {
     /// Run at most `max_steps` hart steps. Stops early when the kernel
     /// halts or polls the UART with no input left to give it.
     pub fn run(&mut self, max_steps: u64) -> Stop {
+        match self.jit.take() {
+            Some(mut jit) => {
+                let stop = self.run_jit(&mut jit, max_steps);
+                self.jit = Some(jit);
+                stop
+            }
+            None => self.run_interpreter(max_steps),
+        }
+    }
+
+    /// [`Machine::run`] on the JIT. The JIT hands control back before every
+    /// step the interpreter takes and between translated blocks, which is
+    /// where the kernel can change what the host does: queue a key, stop at
+    /// the idle poll or the halt loop. Translated code never reads the UART,
+    /// so this sees the same inputs at the same steps as the interpreter loop.
+    fn run_jit(&mut self, jit: &mut Jit, max_steps: u64) -> Stop {
+        let idle = self.program.label("getc_wait").unwrap();
+        let halt = self.program.label("halt").unwrap();
+        let (input, output) = (&mut self.input, &mut self.output);
+        let mut stop = Stop::StepLimit;
+        jit.run_watched(&mut self.cpu, max_steps, &mut |cpu| {
+            output.extend(cpu.uart.drain_output());
+            if cpu.uart.input_len() == 0
+                && let Some(byte) = input.pop_front()
+            {
+                cpu.uart.push_input(byte);
+            }
+            match cpu.pc() {
+                pc if pc == halt => stop = Stop::Halted,
+                pc if pc == idle && cpu.uart.input_len() == 0 => stop = Stop::WaitingForInput,
+                _ => return false,
+            }
+            true
+        });
+        self.output.extend(self.cpu.uart.drain_output());
+        stop
+    }
+
+    fn run_interpreter(&mut self, max_steps: u64) -> Stop {
         let idle = self.program.label("getc_wait").unwrap();
         let halt = self.program.label("halt").unwrap();
         for _ in 0..max_steps {
@@ -1082,6 +1142,22 @@ mod tests {
         let mut machine = Machine::boot();
         assert_eq!(machine.run(10), Stop::StepLimit);
         assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn the_jit_boots_to_the_same_prompt_as_the_interpreter() {
+        let mut reference = Machine::boot();
+        let mut machine = Machine::boot_jit();
+        assert!(machine.uses_jit() && !reference.uses_jit());
+        assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+        assert_eq!(reference.run(STEP_BUDGET), Stop::WaitingForInput);
+        assert_eq!(machine.take_output(), reference.take_output());
+        assert_eq!(machine.cpu().pc(), reference.cpu().pc());
+        assert_eq!(machine.cpu().clint.mtime(), reference.cpu().clint.mtime());
+        assert_eq!(machine.ticks(), reference.ticks());
+        assert!(machine.jit_stats().unwrap().native_steps > 0);
+        assert!(reference.jit_stats().is_none());
     }
 
     #[test]

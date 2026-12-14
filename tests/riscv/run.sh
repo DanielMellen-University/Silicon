@@ -27,7 +27,7 @@ build_and_run() {
     "${prefix}as" -march=rv64im_zifencei -mabi=lp64 -mno-relax \
         -o "$work/test.o" "$work/test.s" &&
     "${prefix}ld" --no-relax -T tests/riscv/link.ld -o "$work/test.elf" "$work/test.o" &&
-    cargo run --quiet --example riscv-test -- "$work/test.elf"
+    cargo run --quiet --example riscv-test -- --both "$work/test.elf"
 }
 
 shopt -s nullglob

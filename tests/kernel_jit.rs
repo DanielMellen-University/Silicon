@@ -321,6 +321,23 @@ fn a_tiny_block_cache_keeps_the_kernel_exact() {
 }
 
 #[test]
+fn small_step_budgets_stop_both_paths_in_the_same_place() {
+    let (mut reference, mut jit) = pair();
+    reference.send("sleep 6\nuptime\n");
+    jit.send("sleep 6\nuptime\n");
+    let mut rng = Rng::new(7);
+    let mut total = 0;
+    while total < 60_000 {
+        let budget = 1 + u64::from(rng.below(700));
+        let want = reference.run(budget);
+        assert_eq!(jit.run(budget), want, "after {total} steps");
+        total += budget;
+        assert_same_state(&reference, &jit, &format!("after {total} steps"));
+    }
+    assert_eq!(jit.take_output(), reference.take_output());
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

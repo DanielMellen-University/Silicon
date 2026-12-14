@@ -200,6 +200,29 @@ fn commands_typed_at_fixed_steps_leave_both_paths_in_the_same_state() {
 }
 
 #[test]
+fn each_timer_interrupt_lands_on_the_same_step() {
+    let handler = silicon::kernel::program().label("machine_trap").unwrap();
+    let mut reference = boot_cpu();
+    let mut entries = Vec::new();
+    for step in 1..=14 * TIMER_INTERVAL {
+        reference.step_hart();
+        if reference.pc() == handler {
+            entries.push(step);
+        }
+    }
+    assert!(entries.len() >= 3, "{entries:?}");
+    for entry in entries {
+        let mut cpu = boot_cpu();
+        let mut jit = silicon::jit::Jit::new();
+        jit.run(&mut cpu, entry - 1);
+        assert_ne!(cpu.pc(), handler, "step {}", entry - 1);
+        jit.run(&mut cpu, 1);
+        assert_eq!(cpu.pc(), handler, "step {entry}");
+        assert_eq!(cpu.csr(0x342), Some(1 << 63 | 7), "mcause at step {entry}");
+    }
+}
+
+#[test]
 fn the_same_ticks_are_counted_after_a_fixed_number_of_steps() {
     let (mut reference, mut jit) = pair();
     for machine in [&mut reference, &mut jit] {

@@ -215,6 +215,67 @@ fn report(stats: &Stats) {
     println!("  exits        {}", exits.join(", "));
 }
 
+/// Type `script` into the kernel's UART a byte at a time, waiting until
+/// the console polls for each byte, and return the steps taken and the
+/// output. Uses the same idle check as `kernel::Machine`.
+/// Boot the kernel on the interpreter or the JIT, type `script` one byte at
+/// a time whenever the console waits for input, and return the steps taken
+/// and the output. `Machine` feeds the UART the same way on both paths.
+fn console_session(script: &str, use_jit: bool) -> (u64, String) {
+    let mut machine = if use_jit {
+        kernel::Machine::boot_jit()
+    } else {
+        kernel::Machine::boot()
+    };
+    let mut input = script.bytes();
+    let mut output = String::new();
+    let mut steps = 0;
+    loop {
+        assert_eq!(
+            machine.run(kernel::STEP_BUDGET),
+            kernel::Stop::WaitingForInput
+        );
+        output += &machine.take_output();
+        match input.next() {
+            Some(byte) => machine.send([byte]),
+            None => break,
+        }
+        steps = machine.cpu().clint.mtime();
+    }
+    (steps, output)
+}
+
+const CONSOLE_SCRIPT: &str =
+    "help\ndisk\ncat 0\nread 1\nspawn\nspawn yield\nsleep 4\ntasks\ntrace\nkill 1\n";
+
+/// Boot the kernel and run the demo script through its console.
+fn console_workload(repeats: usize) {
+    let mut interpreter = Vec::new();
+    let mut jitted = Vec::new();
+    let mut steps = 0;
+    for _ in 0..repeats {
+        let start = Instant::now();
+        let (taken, expected) = console_session(CONSOLE_SCRIPT, false);
+        interpreter.push(start.elapsed().as_secs_f64());
+        steps = taken;
+        let start = Instant::now();
+        let (_, output) = console_session(CONSOLE_SCRIPT, true);
+        jitted.push(start.elapsed().as_secs_f64());
+        assert_eq!(output, expected, "kernel console: output differs");
+    }
+    let (a, b) = (median(interpreter), median(jitted));
+    println!("kernel console session: {steps} steps, median of {repeats}");
+    println!(
+        "  interpreter  {a:.3} s, {:.1} MIPS",
+        steps as f64 / a / 1e6
+    );
+    println!(
+        "  jit          {b:.3} s, {:.1} MIPS",
+        steps as f64 / b / 1e6
+    );
+    println!("  speedup      {:.2}x", a / b);
+    println!("  same output  true");
+}
 fn main() {
     let iterations: u64 = env::args().nth(1).map_or(2_000_000, |arg| {
         arg.parse().expect("ITERATIONS is a number")
@@ -250,4 +311,6 @@ fn main() {
     compare("kernel boot", 4_000_000, repeats, || {
         Cpu::from_elf(&image, kernel::RAM_SIZE).unwrap()
     });
+
+    console_workload(repeats);
 }

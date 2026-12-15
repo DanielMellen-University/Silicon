@@ -45,6 +45,38 @@ cargo test
 runs them. It covers the interpreter, devices, paging, the JIT, differential
 testing and the kernel console, tasks, disk and JIT boot.
 
+## Architecture
+
+```text
+            +------------------------------+
+ host  ---> | kernel::Machine              |  UART queues in and out
+            +------------------------------+
+              |                        |
+   +-------------------+     +---------------------+
+   | cpu::Cpu          |     | jit::Jit            |
+   | interpreter       |     | RV64 blocks to      |
+   | step_hart         |     | x86-64, block cache |
+   +-------------------+     +---------------------+
+              |                        |
+   +-----------------------------------------------+
+   | guest RAM, Sv39 page tables                   |
+   | CLINT, PLIC, UART, virtio block disk          |
+   +-----------------------------------------------+
+              |
+   +-----------------------------------------------+
+   | kernel image from src/kernel.rs (assembler)   |
+   +-----------------------------------------------+
+```
+
+- `src/cpu.rs` is the interpreter and the machine state. `src/memory.rs`,
+  `src/elf.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs` and
+  `src/virtio_blk.rs` are RAM, the loader and the devices.
+- `src/jit/` translates blocks, encodes x86-64 and runs the code from
+  memory mapped with `mmap`.
+- `src/difftest.rs` runs one guest on both paths and compares state.
+- `src/asm.rs` is the assembler, and `src/kernel.rs` builds the kernel
+  image and the host runner that boots it.
+
 ## Reference interpreter
 
 The library executes one unprivileged RV64IM instruction at a time via

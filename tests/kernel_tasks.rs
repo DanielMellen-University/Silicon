@@ -231,6 +231,16 @@ fn kill_refuses_the_console_free_slots_and_bad_numbers() {
 }
 
 #[test]
+fn info_counts_the_live_tasks() {
+    let mut machine = booted();
+    assert!(type_in(&mut machine, "info\n").ends_with("\ntasks live: 1\n> "));
+    type_in(&mut machine, "spawn\nspawn yield\n");
+    assert!(type_in(&mut machine, "info\n").ends_with("\ntasks live: 3\n> "));
+    type_in(&mut machine, "kill 2\n");
+    assert!(type_in(&mut machine, "info\n").ends_with("\ntasks live: 2\n> "));
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

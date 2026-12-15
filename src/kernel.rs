@@ -136,7 +136,7 @@ const HELP: &str = "commands:
   uptime      mtime since boot
   ticks       timer interrupts since boot
   sleep N     wait for N timer interrupts
-  info        trap vector, stack and trap count
+  info        trap vector, stack, trap count and live tasks
   trap        raise a breakpoint and recover
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
@@ -338,6 +338,22 @@ fn tasks(a: &mut Assembler) {
     a.li(T1, 1);
     store_slot(a, T1, "task_live", T0, T2);
     a.mv(A0, T0);
+    a.ret();
+
+    // live_tasks() -> a0, the number of occupied task slots.
+    a.label("live_tasks");
+    a.la(T0, "task_live");
+    a.li(T1, MAX_TASKS as i64);
+    a.li(A0, 0);
+    a.label("live_next");
+    a.beqz(T1, "live_done");
+    a.ld(T2, 0, T0);
+    a.sltu(T2, ZERO, T2);
+    a.add(A0, A0, T2);
+    a.addi(T0, T0, 8);
+    a.addi(T1, T1, -1);
+    a.j("live_next");
+    a.label("live_done");
     a.ret();
 
     // task_switch: the one place the CPU changes tasks. It runs inside the
@@ -1015,6 +1031,10 @@ fn commands(a: &mut Assembler) {
     a.call("puts");
     a.la(T0, "trap_count");
     a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.la_str(A0, "\ntasks live: ");
+    a.call("puts");
+    a.call("live_tasks");
     a.call("put_dec");
     a.li(A0, i64::from(b'\n'));
     a.call("putc");

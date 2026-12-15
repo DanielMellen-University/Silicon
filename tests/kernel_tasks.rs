@@ -27,6 +27,39 @@ fn yield_with_no_other_task_returns_to_the_prompt() {
 }
 
 #[test]
+fn spawn_fills_the_free_slots_in_order_and_then_refuses() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "spawn\n"),
+        "spawn\nspawned 1 (spin)\n> "
+    );
+    assert_eq!(
+        type_in(&mut machine, "spawn spin\n"),
+        "spawn spin\nspawned 2 (spin)\n> "
+    );
+    type_in(&mut machine, "spawn\n");
+    assert_eq!(
+        type_in(&mut machine, "spawn\n"),
+        "spawn\nno free task slot\n> "
+    );
+    assert_eq!(
+        type_in(&mut machine, "tasks\n"),
+        "tasks\ntasks:\n  0 shell running\n  1 spin ready\n  2 spin ready\n  3 spin ready\n> "
+    );
+    assert!((0..4).all(|id| machine.task_live(id)));
+}
+
+#[test]
+fn spawn_rejects_an_unknown_kind() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "spawn nap\n"),
+        "spawn nap\nusage: spawn spin\n> "
+    );
+    assert!(!machine.task_live(1));
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

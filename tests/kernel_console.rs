@@ -59,6 +59,7 @@ fn help_lists_every_command() {
         "vm",
         "protect",
         "tasks",
+        "spawn KIND",
         "yield",
         "halt",
     ] {

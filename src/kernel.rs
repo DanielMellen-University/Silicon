@@ -138,12 +138,13 @@ const HELP: &str = "commands:
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
   tasks       list the kernel tasks
+  spawn KIND  start a task: spin
   yield       switch to the next task
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 13] = [
+const COMMANDS: [(&str, &str); 14] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -155,6 +156,7 @@ const COMMANDS: [(&str, &str); 13] = [
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
     ("tasks", "cmd_tasks"),
+    ("spawn", "cmd_spawn"),
     ("yield", "cmd_yield"),
     ("halt", "cmd_halt"),
 ];
@@ -239,7 +241,21 @@ fn boot(a: &mut Assembler) {
 }
 
 /// What each task slot runs, by `task_kind` value.
-const KINDS: [&str; 1] = ["shell"];
+const KINDS: [&str; 2] = ["shell", "spin"];
+/// `task_kind` values and the `spawn` words that create them.
+const KIND_SPIN: i64 = 1;
+const SPAWNABLE: [(&str, i64); 1] = [("spin", KIND_SPIN)];
+/// Entry point of each kind: a label, with `shell` (0) having none.
+const ENTRIES: [&str; 2] = ["halt", "task_spin"];
+
+/// A saved task context, lowest address first: `ra`, `s0` to `s11`,
+/// then `mepc`. Above it, on the same stack, sits the trap frame the
+/// machine trap handler pops on its way out.
+const CONTEXT_MEPC: i64 = 13 * 8;
+const CONTEXT: i64 = frame(&[RA; 14]);
+const TRAP_FRAME: i64 = frame(&TRAP_SAVED);
+/// Offset of `a0` inside the trap frame, where a new task finds its id.
+const TRAP_A0: i64 = 8 * 8;
 
 /// Load word `id` of the task table `table` into `dst`. Clobbers `T6`.
 fn load_slot(a: &mut Assembler, dst: Reg, table: &str, id: Reg) {
@@ -247,6 +263,14 @@ fn load_slot(a: &mut Assembler, dst: Reg, table: &str, id: Reg) {
     a.slli(T6, id, 3);
     a.add(dst, dst, T6);
     a.ld(dst, 0, dst);
+}
+
+/// Store `src` in word `id` of the task table `table`. Clobbers `tmp` and `T6`.
+fn store_slot(a: &mut Assembler, src: Reg, table: &str, id: Reg, tmp: Reg) {
+    a.la(tmp, table);
+    a.slli(T6, id, 3);
+    a.add(tmp, tmp, T6);
+    a.sd(src, 0, tmp);
 }
 
 /// Task bookkeeping. `sched_init` makes the console task 0, live and
@@ -257,6 +281,64 @@ fn tasks(a: &mut Assembler) {
     a.li(T1, 1);
     a.sd(T1, 0, T0);
     a.ret();
+
+    // task_create(a0 = kind) -> a0 = id, or -1 when every slot is taken.
+    // The new task's stack gets a context and a trap frame, so the first
+    // switch to it pops them and `mret`s into its entry point with its id
+    // in `a0`.
+    a.label("task_create");
+    a.li(T0, 1);
+    a.label("create_find");
+    a.li(T1, MAX_TASKS as i64);
+    a.bgeu(T0, T1, "create_full");
+    load_slot(a, T2, "task_live", T0);
+    a.beqz(T2, "create_found");
+    a.addi(T0, T0, 1);
+    a.j("create_find");
+    a.label("create_full");
+    a.li(A0, -1);
+    a.ret();
+    a.label("create_found");
+    a.la(T1, "task_stacks");
+    a.li(T2, STACK_SIZE as i64);
+    a.mul(T2, T2, T0);
+    a.add(T1, T1, T2);
+    a.addi(T1, T1, -(CONTEXT + TRAP_FRAME));
+    a.li(T2, 0);
+    a.label("create_zero");
+    a.add(T3, T1, T2);
+    a.sd(ZERO, 0, T3);
+    a.addi(T2, T2, 8);
+    a.li(T3, CONTEXT + TRAP_FRAME);
+    a.bltu(T2, T3, "create_zero");
+    a.la(T2, "machine_trap_return");
+    a.sd(T2, 0, T1);
+    a.la(T2, "task_entries");
+    a.slli(T3, A0, 3);
+    a.add(T2, T2, T3);
+    a.ld(T2, 0, T2);
+    a.sd(T2, CONTEXT_MEPC, T1);
+    a.sd(T0, CONTEXT + TRAP_A0, T1);
+    store_slot(a, T1, "task_sp", T0, T2);
+    store_slot(a, A0, "task_kind", T0, T2);
+    store_slot(a, ZERO, "task_count", T0, T2);
+    a.li(T1, 1);
+    store_slot(a, T1, "task_live", T0, T2);
+    a.mv(A0, T0);
+    a.ret();
+
+    // A task that counts in a callee-saved register and publishes the
+    // count, so a switch that loses a register shows up as a count that
+    // goes backwards.
+    a.label("task_spin");
+    a.la(S0, "task_count");
+    a.slli(T0, A0, 3);
+    a.add(S0, S0, T0);
+    a.li(S1, 0);
+    a.label("spin_loop");
+    a.addi(S1, S1, 1);
+    a.sd(S1, 0, S0);
+    a.j("spin_loop");
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -975,6 +1057,58 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0]);
     a.ret();
 
+    // spawn [KIND]: create a task. No argument means spin.
+    a.label("cmd_spawn");
+    push(a, &[RA, S0, S1]);
+    a.mv(S0, A0);
+    a.li(S1, KIND_SPIN);
+    a.lbu(T0, 0, S0);
+    a.beqz(T0, "spawn_go");
+    for (name, kind) in SPAWNABLE {
+        a.mv(A0, S0);
+        a.la_str(A1, name);
+        a.call("match_word");
+        a.li(S1, kind);
+        a.bnez(A0, "spawn_go");
+    }
+    a.la_str(
+        A0,
+        &format!(
+            "usage: spawn {}\n",
+            SPAWNABLE.map(|(name, _)| name).join("|")
+        ),
+    );
+    a.call("puts");
+    a.j("spawn_done");
+    a.label("spawn_go");
+    a.mv(A0, S1);
+    a.call("task_create");
+    a.bltz(A0, "spawn_full");
+    a.j("spawn_made");
+    a.label("spawn_full");
+    a.la_str(A0, "no free task slot\n");
+    a.call("puts");
+    a.j("spawn_done");
+    a.label("spawn_made");
+    a.mv(S0, A0);
+    a.la_str(A0, "spawned ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " (");
+    a.call("puts");
+    load_slot(a, T1, "task_kind", S0);
+    a.la(T0, "kind_names");
+    a.slli(T1, T1, 3);
+    a.add(T0, T0, T1);
+    a.ld(A0, 0, T0);
+    a.call("puts");
+    a.la_str(A0, ")\n");
+    a.call("puts");
+    a.label("spawn_done");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
     // yield: raise a machine software interrupt. The handler runs before
     // the next instruction and is where the task switch happens.
     a.label("cmd_yield");
@@ -1002,6 +1136,10 @@ fn data(a: &mut Assembler) {
     a.label("kind_names");
     for index in 0..KINDS.len() {
         a.address(&format!("kind_{index}"));
+    }
+    a.label("task_entries");
+    for entry in ENTRIES {
+        a.address(entry);
     }
     a.label("command_table");
     for (name, handler) in COMMANDS {

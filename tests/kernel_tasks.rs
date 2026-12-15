@@ -241,6 +241,30 @@ fn info_counts_the_live_tasks() {
 }
 
 #[test]
+fn traps_report_the_same_address_whatever_the_timer_phase() {
+    let address = |text: &str| {
+        text.split(" at ")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let expected = address(&type_in(&mut booted(), "fault\n"));
+    // A longer line typed first moves the fault later in the tick.
+    for padding in 0..150 {
+        let mut machine = booted();
+        type_in(&mut machine, "spawn\nspawn yield\n");
+        let line = format!("echo {}\nfault\n", "x".repeat(padding));
+        let output = type_in(&mut machine, &line);
+        let fault = output.split("fault\n").nth(1).unwrap();
+        assert_eq!(address(fault), expected, "padding {padding}: {output}");
+        assert!(output.ends_with("back from fault\n> "), "{output}");
+    }
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

@@ -258,11 +258,15 @@ const SPAWNABLE: [(&str, i64); 2] = [("spin", KIND_SPIN), ("yield", KIND_YIELD)]
 const ENTRIES: [&str; 3] = ["halt", "task_spin", "task_yield"];
 
 /// A saved task context, lowest address first: `ra`, `s0` to `s11`,
-/// then `mepc`. Above it, on the same stack, sits the trap frame the
+/// then the CSRs in [`CONTEXT_CSRS`]. Above it, on the same stack, sits the trap frame the
 /// machine trap handler pops on its way out.
 const CONTEXT_REGS: [Reg; 13] = [RA, S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11];
+/// CSRs saved after the registers. A trap handler that a task is inside
+/// when the timer fires must find its own `sepc`, `scause` and `stval`
+/// again when it runs on.
+const CONTEXT_CSRS: [u16; 4] = [MEPC, SEPC, SCAUSE, STVAL];
 const CONTEXT_MEPC: i64 = 13 * 8;
-const CONTEXT: i64 = frame(&[RA; 14]);
+const CONTEXT: i64 = frame(&[RA; 17]);
 const TRAP_FRAME: i64 = frame(&TRAP_SAVED);
 /// Offset of `a0` inside the trap frame, where a new task finds its id.
 const TRAP_A0: i64 = 8 * 8;
@@ -379,8 +383,10 @@ fn tasks(a: &mut Assembler) {
     for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
         a.sd(reg, slot as i64 * 8, SP);
     }
-    a.csrr(T3, MEPC);
-    a.sd(T3, CONTEXT_MEPC, SP);
+    for (slot, csr) in CONTEXT_CSRS.into_iter().enumerate() {
+        a.csrr(T3, csr);
+        a.sd(T3, CONTEXT_MEPC + slot as i64 * 8, SP);
+    }
     store_slot(a, SP, "task_sp", T1, T4);
     a.sd(T2, 0, T0);
     a.la(T3, "trace_len");
@@ -398,8 +404,10 @@ fn tasks(a: &mut Assembler) {
     for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
         a.ld(reg, slot as i64 * 8, SP);
     }
-    a.ld(T3, CONTEXT_MEPC, SP);
-    a.csrw(MEPC, T3);
+    for (slot, csr) in CONTEXT_CSRS.into_iter().enumerate() {
+        a.ld(T3, CONTEXT_MEPC + slot as i64 * 8, SP);
+        a.csrw(csr, T3);
+    }
     a.addi(SP, SP, CONTEXT);
     a.label("switch_done");
     a.ret();

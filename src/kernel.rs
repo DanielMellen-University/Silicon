@@ -1643,6 +1643,35 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_context_holds_every_register_and_csr_it_names() {
+        assert_eq!(CONTEXT_REGS.len() as i64 * 8, CONTEXT_MEPC);
+        let slots = CONTEXT_REGS.len() + CONTEXT_CSRS.len();
+        assert_eq!(CONTEXT, frame(&vec![RA; slots]));
+        assert_eq!(CONTEXT % 16, 0);
+        assert_eq!(TRAP_FRAME % 16, 0);
+        assert_eq!(TRAP_SAVED[(TRAP_A0 / 8) as usize], A0);
+        assert!((CONTEXT + TRAP_FRAME) as u64 <= STACK_SIZE);
+    }
+
+    #[test]
+    fn a_switched_out_task_keeps_its_stack_pointer_inside_its_own_stack() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        machine.send("spawn\nspawn yield\nspawn\nsleep 9\n");
+        machine.run(STEP_BUDGET);
+        let stacks = machine.program().label("task_stacks").unwrap();
+        for id in 1..MAX_TASKS {
+            let sp = machine.word("task_sp", id);
+            let (low, high) = (stacks + (id - 1) * STACK_SIZE, stacks + id * STACK_SIZE);
+            assert!(
+                sp >= low && sp < high,
+                "task {id}: {sp:#x} outside {low:#x}..{high:#x}"
+            );
+            assert_eq!(sp % 16, 0, "task {id}");
+        }
+    }
+
+    #[test]
     fn the_run_budget_bounds_a_boot() {
         let mut machine = Machine::boot();
         assert_eq!(machine.run(10), Stop::StepLimit);

@@ -188,6 +188,49 @@ fn a_yielding_task_counts_once_per_turn_and_a_spinner_once_per_tick() {
 }
 
 #[test]
+fn kill_stops_a_task_and_frees_its_slot() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\nspawn yield\nsleep 4\n");
+    assert_eq!(type_in(&mut machine, "kill 1\n"), "kill 1\nkilled 1\n> ");
+    assert!(!machine.task_live(1) && machine.task_live(2));
+    let frozen = machine.task_count(1);
+    type_in(&mut machine, "sleep 4\n");
+    assert_eq!(machine.task_count(1), frozen);
+    assert!(machine.task_count(2) > 0);
+    let trace = trace(&mut machine);
+    assert!(trace.iter().rev().take(4).all(|&id| id != 1), "{trace:?}");
+    // The next spawn takes the freed slot and starts counting from zero.
+    assert_eq!(
+        type_in(&mut machine, "spawn yield\n"),
+        "spawn yield\nspawned 1 (yield)\n> "
+    );
+    assert_eq!(machine.task_count(1), 0);
+    type_in(&mut machine, "sleep 4\n");
+    assert!(machine.task_count(1) > 0 && machine.task_count(1) < frozen);
+}
+
+#[test]
+fn kill_refuses_the_console_free_slots_and_bad_numbers() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\n");
+    for line in [
+        "kill",
+        "kill 0",
+        "kill 2",
+        "kill 9",
+        "kill x",
+        "kill 99999999999999999999",
+    ] {
+        assert_eq!(
+            type_in(&mut machine, &format!("{line}\n")),
+            format!("{line}\nno such task\n> "),
+            "{line}"
+        );
+    }
+    assert!(machine.task_live(0) && machine.task_live(1));
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

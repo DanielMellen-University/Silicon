@@ -143,13 +143,14 @@ const HELP: &str = "commands:
   protect     store to a read-only page and recover
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
+  kill N      stop task N
   yield       switch to the next task
   trace       the last task switches, oldest first
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 15] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -162,6 +163,7 @@ const COMMANDS: [(&str, &str); 15] = [
     ("protect", "cmd_protect"),
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
+    ("kill", "cmd_kill"),
     ("yield", "cmd_yield"),
     ("trace", "cmd_trace"),
     ("halt", "cmd_halt"),
@@ -1226,6 +1228,32 @@ fn commands(a: &mut Assembler) {
     a.li(A0, i64::from(b'\n'));
     a.call("putc");
     pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    // kill N: free a task slot other than the console's. The task stops
+    // being scheduled and its stack is reused by the next spawn.
+    a.label("cmd_kill");
+    push(a, &[RA, S0]);
+    a.call("parse_dec");
+    a.mv(S0, A0);
+    a.beqz(S0, "kill_bad");
+    a.li(T0, MAX_TASKS as i64);
+    a.bgeu(S0, T0, "kill_bad");
+    load_slot(a, T1, "task_live", S0);
+    a.beqz(T1, "kill_bad");
+    store_slot(a, ZERO, "task_live", S0, T2);
+    a.la_str(A0, "killed ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.j("kill_done");
+    a.label("kill_bad");
+    a.la_str(A0, "no such task\n");
+    a.call("puts");
+    a.label("kill_done");
+    pop(a, &[RA, S0]);
     a.ret();
 
     a.label("cmd_yield");

@@ -251,6 +251,7 @@ const ENTRIES: [&str; 2] = ["halt", "task_spin"];
 /// A saved task context, lowest address first: `ra`, `s0` to `s11`,
 /// then `mepc`. Above it, on the same stack, sits the trap frame the
 /// machine trap handler pops on its way out.
+const CONTEXT_REGS: [Reg; 13] = [RA, S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11];
 const CONTEXT_MEPC: i64 = 13 * 8;
 const CONTEXT: i64 = frame(&[RA; 14]);
 const TRAP_FRAME: i64 = frame(&TRAP_SAVED);
@@ -325,6 +326,43 @@ fn tasks(a: &mut Assembler) {
     a.li(T1, 1);
     store_slot(a, T1, "task_live", T0, T2);
     a.mv(A0, T0);
+    a.ret();
+
+    // task_switch: the one place the CPU changes tasks. It runs inside the
+    // machine trap handler, so the interrupted task's caller-saved registers
+    // are already in its trap frame. Save the rest of its context, switch
+    // stacks to the next live slot in round-robin order and restore that
+    // task's context. It returns on the new stack, to wherever the new
+    // task last called it from.
+    a.label("task_switch");
+    a.la(T0, "current");
+    a.ld(T1, 0, T0);
+    a.mv(T2, T1);
+    a.label("switch_pick");
+    a.addi(T2, T2, 1);
+    a.li(T3, MAX_TASKS as i64);
+    a.bltu(T2, T3, "switch_try");
+    a.li(T2, 0);
+    a.label("switch_try");
+    a.beq(T2, T1, "switch_done");
+    load_slot(a, T4, "task_live", T2);
+    a.beqz(T4, "switch_pick");
+    a.addi(SP, SP, -CONTEXT);
+    for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
+        a.sd(reg, slot as i64 * 8, SP);
+    }
+    a.csrr(T3, MEPC);
+    a.sd(T3, CONTEXT_MEPC, SP);
+    store_slot(a, SP, "task_sp", T1, T4);
+    a.sd(T2, 0, T0);
+    load_slot(a, SP, "task_sp", T2);
+    for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
+        a.ld(reg, slot as i64 * 8, SP);
+    }
+    a.ld(T3, CONTEXT_MEPC, SP);
+    a.csrw(MEPC, T3);
+    a.addi(SP, SP, CONTEXT);
+    a.label("switch_done");
     a.ret();
 
     // A task that counts in a callee-saved register and publishes the
@@ -570,12 +608,14 @@ fn traps(a: &mut Assembler) {
     a.addi(T1, T1, 1);
     a.sd(T1, 0, T0);
     a.call("timer_arm");
+    a.call("task_switch");
     a.j("machine_trap_return");
     a.label("machine_not_timer");
     a.li(T0, SOFTWARE_CAUSE);
     a.bne(S0, T0, "machine_not_software");
     a.li(T0, MSIP as i64);
     a.sw(ZERO, 0, T0);
+    a.call("task_switch");
     a.j("machine_trap_return");
     a.label("machine_not_software");
     a.bltz(S0, "machine_interrupt");
@@ -1308,6 +1348,13 @@ impl Machine {
     /// Whether task slot `id` holds a task.
     pub fn task_live(&self, id: u64) -> bool {
         id < MAX_TASKS && self.word("task_live", id) != 0
+    }
+
+    /// How far task `id` has counted. Spinning tasks count on every pass of
+    /// their loop.
+    pub fn task_count(&self, id: u64) -> u64 {
+        assert!(id < MAX_TASKS);
+        self.word("task_count", id)
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.

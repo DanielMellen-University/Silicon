@@ -60,6 +60,32 @@ fn spawn_rejects_an_unknown_kind() {
 }
 
 #[test]
+fn a_spawned_task_runs_while_the_console_sleeps() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\n");
+    assert_eq!(machine.task_count(1), 0);
+    assert_eq!(
+        type_in(&mut machine, "sleep 4\n"),
+        "sleep 4\nslept 4 ticks\n> "
+    );
+    assert!(machine.task_count(1) > 1_000, "{}", machine.task_count(1));
+    assert_eq!(machine.current_task(), 0);
+}
+
+#[test]
+fn the_task_keeps_counting_across_every_switch() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\n");
+    let mut last = 0;
+    for _ in 0..8 {
+        type_in(&mut machine, "sleep 2\n");
+        let now = machine.task_count(1);
+        assert!(now > last, "count went from {last} to {now}");
+        last = now;
+    }
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

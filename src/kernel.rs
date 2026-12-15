@@ -137,7 +137,7 @@ const HELP: &str = "commands:
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
-  tasks       list the kernel tasks
+  tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin
   yield       switch to the next task
   halt        stop the kernel
@@ -1097,6 +1097,10 @@ fn commands(a: &mut Assembler) {
     a.la_str(A0, " runs ");
     a.call("puts");
     load_slot(a, A0, "task_runs", S0);
+    a.call("put_dec");
+    a.la_str(A0, " count ");
+    a.call("puts");
+    load_slot(a, A0, "task_count", S0);
     a.call("put_dec");
     a.li(A0, i64::from(b'\n'));
     a.call("putc");

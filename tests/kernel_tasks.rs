@@ -44,7 +44,7 @@ fn spawn_fills_the_free_slots_in_order_and_then_refuses() {
     );
     assert_eq!(
         without_numbers(&type_in(&mut machine, "tasks\n")),
-        "tasks\ntasks:\n  0 shell running runs N\n  1 spin ready runs N\n  2 spin ready runs N\n  3 spin ready runs N\n> "
+        "tasks\ntasks:\n  0 shell running runs N count N\n  1 spin ready runs N count N\n  2 spin ready runs N count N\n  3 spin ready runs N count N\n> "
     );
     assert!((0..4).all(|id| machine.task_live(id)));
 }
@@ -100,22 +100,42 @@ fn every_switch_is_counted_per_task() {
     }
     let listing = type_in(&mut machine, "tasks\n");
     assert!(
-        listing.contains(&format!("runs {}\n", machine.task_runs(1))),
+        listing.contains(&format!("runs {} count ", machine.task_runs(1))),
         "{listing}"
     );
 }
 
-/// A listing with every number after `runs` replaced by `N`.
-fn without_numbers(listing: &str) -> String {
+/// Replace the number after each `key` with `N`.
+fn mask(listing: &str, key: &str) -> String {
     listing
-        .split("runs ")
+        .split(key)
         .enumerate()
         .map(|(index, part)| match index {
             0 => part.to_string(),
             _ => format!("N{}", part.trim_start_matches(|c: char| c.is_ascii_digit())),
         })
         .collect::<Vec<_>>()
-        .join("runs ")
+        .join(key)
+}
+
+/// A listing with its `runs` and `count` numbers replaced by `N`.
+fn without_numbers(listing: &str) -> String {
+    mask(&mask(listing, "runs "), "count ")
+}
+
+#[test]
+fn tasks_prints_the_counter_the_task_publishes() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\nsleep 3\n");
+    let listing = type_in(&mut machine, "tasks\n");
+    let line = listing.lines().find(|l| l.contains(" spin ")).unwrap();
+    let printed: u64 = line.rsplit(' ').next().unwrap().parse().unwrap();
+    // The spinner keeps counting while the console prints, so what was
+    // printed can only be behind the counter's value afterwards.
+    assert!(
+        printed > 1_000 && printed <= machine.task_count(1),
+        "{listing}"
+    );
 }
 
 #[test]
@@ -123,6 +143,6 @@ fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(
         type_in(&mut machine, "tasks\n"),
-        "tasks\ntasks:\n  0 shell running runs 1\n> "
+        "tasks\ntasks:\n  0 shell running runs 1 count 0\n> "
     );
 }

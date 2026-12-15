@@ -330,14 +330,24 @@ fn console_workload(repeats: usize, rows: &mut Vec<Row>) {
     });
 }
 fn main() {
-    let iterations: u64 = env::args().nth(1).map_or(2_000_000, |arg| {
-        arg.parse().expect("ITERATIONS is a number")
-    });
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("usage: jit-bench [ITERATIONS] [REPEATS]");
+        println!("  ITERATIONS  hash loop iterations, default 2000000");
+        println!("  REPEATS     timed runs per path, median reported, default 5");
+        return;
+    }
+    let number = |index: usize, default: u64, name: &str| -> u64 {
+        args.get(index).map_or(default, |arg| {
+            arg.parse()
+                .unwrap_or_else(|_| panic!("{name} must be a number, got {arg:?}"))
+        })
+    };
+    let iterations = number(0, 2_000_000, "ITERATIONS");
+    assert!(iterations > 0, "ITERATIONS must be at least 1");
     println!("{}", host());
     let mut rows = Vec::new();
-    let repeats: usize = env::args()
-        .nth(2)
-        .map_or(5, |arg| arg.parse().expect("REPEATS is a number"));
+    let repeats = number(1, 5, "REPEATS") as usize;
     assert!(repeats > 0, "REPEATS must be at least 1");
     let code = hash_loop(iterations as i64);
     compare("hash loop", iterations * 11 + 4, repeats, &mut rows, || {

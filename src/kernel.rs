@@ -44,6 +44,9 @@ pub const STEP_BUDGET: u64 = 2_000_000;
 pub const TIMER_INTERVAL: u64 = 5_000;
 
 const STACK_SIZE: u64 = 0x1000;
+/// Task slots, the console task included. Slot 0 is the console and runs
+/// on the boot stack; every other slot gets a stack of its own.
+pub const MAX_TASKS: u64 = 4;
 const MTIME: u64 = CLINT_BASE + 0xbff8;
 const MTIMECMP: u64 = CLINT_BASE + 0x4000;
 /// `mie.MTIE`, and `mcause` for a machine timer interrupt.
@@ -148,7 +151,7 @@ const COMMANDS: [(&str, &str); 11] = [
 ];
 
 /// Stack frame size for saving `regs`, keeping `sp` 16-byte aligned.
-fn frame(regs: &[Reg]) -> i64 {
+const fn frame(regs: &[Reg]) -> i64 {
     (regs.len() * 8).next_multiple_of(16) as i64
 }
 
@@ -922,6 +925,12 @@ fn data(a: &mut Assembler) {
     a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
+    a.bss("task_live", MAX_TASKS * 8, 8);
+    a.bss("task_sp", MAX_TASKS * 8, 8);
+    a.bss("task_kind", MAX_TASKS * 8, 8);
+    a.bss("task_count", MAX_TASKS * 8, 8);
+    a.bss("current", 8, 8);
+    a.bss("task_stacks", (MAX_TASKS - 1) * STACK_SIZE, 16);
     a.bss("stack", STACK_SIZE, 16);
     a.bss("stack_top", 0, 16);
     a.bss("bss_end", 0, 8);
@@ -1149,6 +1158,20 @@ mod tests {
             uart
         );
         assert!((UNMAPPED as u64) < PLIC_BASE && page(UNMAPPED as u64) != page(CLINT_BASE));
+    }
+
+    #[test]
+    fn the_task_table_and_stacks_sit_inside_bss() {
+        let program = program();
+        let label = |name: &str| program.label(name).unwrap();
+        for table in ["task_live", "task_sp", "task_kind", "task_count"] {
+            assert_eq!(label(table) % 8, 0, "{table}");
+            assert!(label(table) >= label("bss_start") && label(table) < label("bss_end"));
+        }
+        let stacks = label("task_stacks");
+        assert_eq!(stacks % 16, 0);
+        assert_eq!(label("stack") - stacks, (MAX_TASKS - 1) * STACK_SIZE);
+        assert!(program.end() <= RAM_SIZE as u64);
     }
 
     #[test]

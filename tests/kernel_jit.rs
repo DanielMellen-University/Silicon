@@ -259,7 +259,7 @@ fn single_steps_around_each_timer_interrupt_agree() {
     let handler = silicon::kernel::program().label("machine_trap").unwrap();
     let mut probe = boot_cpu();
     let mut entries = Vec::new();
-    for step in 1..=9 * TIMER_INTERVAL {
+    for step in 1..=12 * TIMER_INTERVAL {
         probe.step_hart();
         if probe.pc() == handler {
             entries.push(step);

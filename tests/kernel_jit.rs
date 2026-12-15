@@ -333,6 +333,21 @@ fn single_steps_around_each_timer_interrupt_agree() {
 }
 
 #[test]
+fn spinning_tasks_run_native_on_the_jit() {
+    if !NATIVE {
+        return;
+    }
+    let mut jit = Machine::boot_jit();
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    jit.send("spawn\nspawn yield\nsleep 10\n");
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    assert!(jit.task_count(1) > 1_000 && jit.task_count(2) > 0);
+    let stats = jit.jit_stats().unwrap();
+    assert!(stats.native_share() > 0.9, "{stats:?}");
+    assert!(jit.switches() >= 10, "{}", jit.switches());
+}
+
+#[test]
 fn the_kernel_mostly_runs_native_and_leaves_native_code_for_traps_and_devices() {
     if !NATIVE {
         return;

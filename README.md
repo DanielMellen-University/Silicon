@@ -118,14 +118,19 @@ erases, and CR, LF or CRLF ends a line.
 | `fault` | Loads from an unmapped page and comes back through the trap handler |
 | `vm` | Prints `satp`, then writes the test page and reads it back through its alias |
 | `protect` | Stores to the read-only alias and comes back through the trap handler |
+| `spawn KIND` | Starts a task, `spin` (the default) or `yield` |
+| `tasks` | Lists the tasks with how often each was switched to and what it has counted |
+| `trace` | Prints the ids of the last 16 task switches, oldest first |
+| `kill N` | Stops task `N` and frees its slot |
+| `yield` | Switches to the next task now instead of at the next tick |
 | `halt` | Stops the kernel |
 
 The supervisor trap handler saves the registers it touches, prints the
 cause, `sepc` and `stval`, steps past the instruction that trapped and
 returns with `sret`, so the console keeps running. Timer interrupts go to
 the machine handler, which bumps the tick count, sets `mtimecmp` to
-`mtime` plus `kernel::TIMER_INTERVAL` (5000 instructions) and returns with
-`mret`. They are not counted as traps. The UART is still polled.
+`mtime` plus `kernel::TIMER_INTERVAL` (5000 instructions), may switch
+tasks (see below) and returns with `mret`. They are not counted as traps. The UART is still polled.
 
 Boot it on the interpreter:
 
@@ -152,6 +157,43 @@ back from protect
 > halt
 halted
 ```
+
+### Tasks
+
+The console is task 0. `spawn` adds up to three more, each with its own
+4 KiB stack. A `spin` task counts in a loop and never gives up the CPU. A
+`yield` task counts once and then asks to be switched out, so it counts once
+per turn.
+
+Every switch happens in the machine trap handler. A timer tick or the
+`yield` command, which raises a machine software interrupt through the
+CLINT's `msip` register, enters it. `task_switch` saves `ra`, `s0` to
+`s11` and four CSRs on the old task's stack, stores `sp`, takes the next
+live slot in round-robin order and loads that task's `sp` and context. The
+trap frame the handler already pushed holds the rest of the registers, and a
+new task starts from a hand-built context and frame. Tasks run in supervisor
+mode and the console is switched out like any other task, so `sleep`
+keeps counting ticks while the others run.
+
+```text
+> spawn
+spawned 1 (spin)
+> spawn yield
+spawned 2 (yield)
+> sleep 6
+slept 6 ticks
+> tasks
+tasks:
+  0 shell running runs 4 count 0
+  1 spin ready runs 3 count 4879
+  2 yield ready runs 3 count 3
+> trace
+trace: 1 2 0 1 2 0 1 2 0
+```
+
+`tests/kernel_tasks.rs` drives this from Rust, and `tests/kernel_jit.rs`
+runs the same task scripts on both paths and compares state after every
+chunk of steps.
 
 On a terminal, keys go straight to the kernel and Ctrl-D leaves.
 `kernel::Machine` does the same from Rust: `send` types bytes, `run`

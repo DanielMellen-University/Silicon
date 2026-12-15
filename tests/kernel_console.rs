@@ -59,6 +59,7 @@ fn help_lists_every_command() {
         "vm",
         "protect",
         "disk",
+        "read N",
         "tasks",
         "spawn KIND",
         "yield",

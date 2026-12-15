@@ -151,7 +151,8 @@ const HELP: &str = "commands:
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
-  disk        probe the virtio disk
+  disk        set up the virtio disk and describe it
+  read N      read disk sector N
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
   kill N      stop task N
@@ -161,7 +162,7 @@ const HELP: &str = "commands:
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 17] = [
+const COMMANDS: [(&str, &str); 18] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -173,6 +174,7 @@ const COMMANDS: [(&str, &str); 17] = [
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
     ("disk", "cmd_disk"),
+    ("read", "cmd_read"),
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
     ("kill", "cmd_kill"),
@@ -479,6 +481,60 @@ fn disk_driver(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // disk_read(a0 = sector) -> a0: read one sector into the DMA page's
+    // buffer. Three descriptors chain a request header, the buffer the
+    // device writes and a status byte the device writes.
+    a.label("disk_read");
+    a.la(T3, "disk_dma");
+    a.sw(ZERO, DMA_HEADER, T3);
+    a.sw(ZERO, DMA_HEADER + 4, T3);
+    a.sd(A0, DMA_HEADER + 8, T3);
+    a.li(T1, DISK_PENDING);
+    a.sb(T1, DMA_STATUS, T3);
+    disk_descriptor(a, 0, DMA_HEADER, 16, virtio_blk::DESC_F_NEXT, 1);
+    disk_descriptor(
+        a,
+        1,
+        DMA_BUFFER,
+        SECTOR_SIZE as i64,
+        virtio_blk::DESC_F_NEXT | virtio_blk::DESC_F_WRITE,
+        2,
+    );
+    disk_descriptor(a, 2, DMA_STATUS, 1, virtio_blk::DESC_F_WRITE, 0);
+    // Publish head 0 in the next available slot, then bump the index.
+    a.la(T5, "disk_avail");
+    a.ld(T1, 0, T5);
+    a.andi(T2, T1, DISK_QUEUE as i64 - 1);
+    a.slli(T2, T2, 1);
+    a.add(T2, T3, T2);
+    a.sh(ZERO, DMA_AVAIL + 4, T2);
+    a.addi(T1, T1, 1);
+    a.sd(T1, 0, T5);
+    a.sh(T1, DMA_AVAIL + 2, T3);
+    a.li(T0, base);
+    a.sw(ZERO, reg::QUEUE_NOTIFY as i64, T0);
+    // The device runs the request before the notify store retires, but a
+    // real one would not, so poll the used ring with a bound.
+    a.slli(T1, T1, 48);
+    a.srli(T1, T1, 48);
+    a.li(T2, DISK_POLLS);
+    a.label("read_poll");
+    a.lhu(T4, DMA_USED + 2, T3);
+    a.beq(T4, T1, "read_done");
+    a.addi(T2, T2, -1);
+    a.bnez(T2, "read_poll");
+    a.li(A0, DiskError::Timeout as i64);
+    a.ret();
+    a.label("read_done");
+    a.lw(T4, reg::INTERRUPT_STATUS as i64, T0);
+    a.sw(T4, reg::INTERRUPT_ACK as i64, T0);
+    a.lbu(T4, DMA_STATUS, T3);
+    a.li(A0, DiskError::None as i64);
+    a.beqz(T4, "read_ok");
+    a.li(A0, DiskError::Io as i64);
+    a.label("read_ok");
+    a.ret();
+
     a.label("disk_init");
     a.li(T0, base);
     a.li(T1, 0);
@@ -572,6 +628,27 @@ const DMA_DESC: i64 = 0;
 const DMA_AVAIL: i64 = 128;
 const DMA_USED: i64 = 256;
 
+/// The request header, the status byte and the sector buffer.
+const DMA_HEADER: i64 = 512;
+const DMA_STATUS: i64 = 528;
+const DMA_BUFFER: i64 = 1024;
+/// What the status byte holds until the device overwrites it.
+const DISK_PENDING: i64 = 0xff;
+/// Polls of the used ring before a transfer counts as lost.
+const DISK_POLLS: i64 = 10_000;
+
+/// Fill descriptor `index` of the DMA page's table (base in `T3`) with a
+/// buffer at `offset` into the page. Clobbers `T4`.
+fn disk_descriptor(a: &mut Assembler, index: i64, offset: i64, len: i64, flags: u16, next: u16) {
+    let entry = DMA_DESC + index * 16;
+    a.addi(T4, T3, offset);
+    a.sd(T4, entry, T3);
+    a.li(T4, len);
+    a.sw(T4, entry + 8, T3);
+    a.li(T4, i64::from(flags) | i64::from(next) << 16);
+    a.sw(T4, entry + 12, T3);
+}
+
 /// Feature bits the driver uses: the device's block size.
 const DISK_FEATURES: u64 = virtio_blk::FEATURE_BLK_SIZE;
 /// Status once the driver has acknowledged itself and asked for FEATURES_OK.
@@ -584,6 +661,8 @@ enum DiskError {
     None = 0,
     NoDevice = 1,
     Rejected = 2,
+    Io = 3,
+    Timeout = 4,
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -1292,6 +1371,30 @@ fn commands(a: &mut Assembler) {
     a.la_str(A0, "disk: the device rejected the features\n");
     a.label("disk_say");
     a.call("puts");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    // read N: read sector N and say how it went.
+    a.label("cmd_read");
+    push(a, &[RA, S0]);
+    a.call("parse_dec");
+    a.mv(S0, A0);
+    a.call("disk_open");
+    a.bnez(A0, "read_failed");
+    a.mv(A0, S0);
+    a.call("disk_read");
+    a.bnez(A0, "read_failed");
+    a.la_str(A0, "sector ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " read\n");
+    a.call("puts");
+    a.j("read_end");
+    a.label("read_failed");
+    a.la_str(A0, "read failed\n");
+    a.call("puts");
+    a.label("read_end");
     pop(a, &[RA, S0]);
     a.ret();
 

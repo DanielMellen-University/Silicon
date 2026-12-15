@@ -1,8 +1,8 @@
 //! The kernel's virtio block driver, driven from the console against the
 //! device in `silicon::virtio_blk`.
 
-use silicon::kernel::{Machine, STEP_BUDGET, Stop};
-use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, VirtioBlk, status};
+use silicon::kernel::{Machine, STEP_BUDGET, Stop, demo_disk};
+use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, SECTOR_SIZE, VirtioBlk, status};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -89,6 +89,49 @@ fn the_device_is_set_up_once_and_later_commands_reuse_it() {
     let status = machine.cpu().disk.as_ref().unwrap().status();
     assert_eq!(type_in(&mut machine, "disk\n"), first);
     assert_eq!(machine.cpu().disk.as_ref().unwrap().status(), status);
+}
+
+/// The sector buffer the driver filled, straight from guest RAM.
+fn buffer(machine: &Machine) -> Vec<u8> {
+    let address = machine.program().label("disk_dma").unwrap() + 1024;
+    machine
+        .cpu()
+        .memory
+        .read(address, SECTOR_SIZE)
+        .unwrap()
+        .to_vec()
+}
+
+#[test]
+fn read_pulls_a_sector_through_the_virtqueue() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "read 0\n"),
+        "read 0\nsector 0 read\n> "
+    );
+    let disk = machine.cpu().disk.as_ref().unwrap();
+    assert_eq!(disk.read_count(), 1);
+    assert_eq!(disk.interrupt_status(), 0, "the driver acknowledges it");
+    assert_eq!(buffer(&machine), &demo_disk().image()[..SECTOR_SIZE]);
+}
+
+#[test]
+fn read_follows_the_sector_number_through_every_sector_of_the_disk() {
+    let mut machine = booted();
+    let image = demo_disk().image().to_vec();
+    for sector in [3, 1, 7, 0, 5, 5, 2, 6, 4] {
+        let output = type_in(&mut machine, &format!("read {sector}\n"));
+        assert!(
+            output.ends_with(&format!("sector {sector} read\n> ")),
+            "{output}"
+        );
+        assert_eq!(
+            buffer(&machine),
+            &image[sector * 512..(sector + 1) * 512],
+            "sector {sector}"
+        );
+    }
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 9);
 }
 
 #[test]

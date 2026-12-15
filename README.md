@@ -383,6 +383,7 @@ checks that both end in the same state.
 ```sh
 cargo run --release --example jit-bench              # 2,000,000 hash iterations, 5 repeats
 cargo run --release --example jit-bench -- 2000000 9  # ITERATIONS REPEATS
+cargo run --release --example jit-bench -- --help
 ```
 
 The workloads are a hash loop of integer and multiply instructions, a

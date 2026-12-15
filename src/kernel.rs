@@ -152,7 +152,7 @@ const HELP: &str = "commands:
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
   disk        set up the virtio disk and describe it
-  read N      read disk sector N
+  read N      read disk sector N and print it in hex
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
   kill N      stop task N
@@ -770,6 +770,24 @@ fn numbers(a: &mut Assembler) {
     pop(a, &[RA, S0, S1, S2]);
     a.ret();
 
+    // put_byte(a0) prints the low byte as exactly two hex digits.
+    a.label("put_byte");
+    push(a, &[RA, S0]);
+    a.mv(S0, A0);
+    a.srli(T0, S0, 4);
+    a.andi(T0, T0, 15);
+    a.la(T1, "hex_digits");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("putc");
+    a.andi(T0, S0, 15);
+    a.la(T1, "hex_digits");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("putc");
+    pop(a, &[RA, S0]);
+    a.ret();
+
     // Digits are built backwards in a 20-byte buffer above the saved
     // registers, enough for any u64.
     a.label("put_dec");
@@ -1374,7 +1392,41 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0]);
     a.ret();
 
-    // read N: read sector N and say how it went.
+    // dump_sector: print the sector buffer, sixteen bytes a line, each
+    // line starting with its offset.
+    a.label("dump_sector");
+    push(a, &[RA, S0, S1]);
+    a.li(S0, 0);
+    a.label("dump_line");
+    a.li(T0, SECTOR_SIZE as i64);
+    a.bgeu(S0, T0, "dump_done");
+    a.srli(A0, S0, 8);
+    a.call("put_byte");
+    a.mv(A0, S0);
+    a.call("put_byte");
+    a.la_str(A0, ":");
+    a.call("puts");
+    a.li(S1, 0);
+    a.label("dump_byte");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.la(T0, "disk_dma");
+    a.add(T0, T0, S0);
+    a.add(T0, T0, S1);
+    a.lbu(A0, DMA_BUFFER, T0);
+    a.call("put_byte");
+    a.addi(S1, S1, 1);
+    a.li(T0, 16);
+    a.bltu(S1, T0, "dump_byte");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.addi(S0, S0, 16);
+    a.j("dump_line");
+    a.label("dump_done");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    // read N: read sector N and print it.
     a.label("cmd_read");
     push(a, &[RA, S0, S1]);
     a.mv(S1, A0);
@@ -1398,8 +1450,9 @@ fn commands(a: &mut Assembler) {
     a.call("puts");
     a.mv(A0, S0);
     a.call("put_dec");
-    a.la_str(A0, " read\n");
+    a.la_str(A0, ":\n");
     a.call("puts");
+    a.call("dump_sector");
     a.j("read_end");
     a.label("read_failed");
     a.la_str(A0, "read failed\n");

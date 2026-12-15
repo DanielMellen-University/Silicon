@@ -102,13 +102,37 @@ fn buffer(machine: &Machine) -> Vec<u8> {
         .to_vec()
 }
 
+/// The bytes a `read` printed, parsed back from its hex lines.
+fn dumped(output: &str, sector: usize) -> Vec<u8> {
+    let body = output
+        .split_once(&format!("sector {sector}:\n"))
+        .unwrap_or_else(|| panic!("{output:?}"))
+        .1
+        .strip_suffix("> ")
+        .unwrap();
+    let mut bytes = Vec::new();
+    for (index, line) in body.lines().enumerate() {
+        let (offset, hex) = line.split_once(": ").unwrap_or_else(|| panic!("{line:?}"));
+        assert_eq!(
+            usize::from_str_radix(offset, 16).unwrap(),
+            index * 16,
+            "{line}"
+        );
+        assert_eq!(offset.len(), 4);
+        bytes.extend(hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()));
+    }
+    bytes
+}
+
 #[test]
 fn read_pulls_a_sector_through_the_virtqueue() {
     let mut machine = booted();
-    assert_eq!(
-        type_in(&mut machine, "read 0\n"),
-        "read 0\nsector 0 read\n> "
+    let output = type_in(&mut machine, "read 0\n");
+    assert!(
+        output.starts_with("read 0\nsector 0:\n0000: 53 69 6c 69 63 6f 6e 20"),
+        "{output}"
     );
+    assert_eq!(dumped(&output, 0), &demo_disk().image()[..SECTOR_SIZE]);
     let disk = machine.cpu().disk.as_ref().unwrap();
     assert_eq!(disk.read_count(), 1);
     assert_eq!(disk.interrupt_status(), 0, "the driver acknowledges it");
@@ -121,9 +145,9 @@ fn read_follows_the_sector_number_through_every_sector_of_the_disk() {
     let image = demo_disk().image().to_vec();
     for sector in [3, 1, 7, 0, 5, 5, 2, 6, 4] {
         let output = type_in(&mut machine, &format!("read {sector}\n"));
-        assert!(
-            output.ends_with(&format!("sector {sector} read\n> ")),
-            "{output}"
+        assert_eq!(
+            dumped(&output, sector),
+            &image[sector * 512..(sector + 1) * 512]
         );
         assert_eq!(
             buffer(&machine),
@@ -145,7 +169,7 @@ fn read_wants_a_sector_number() {
         );
     }
     assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 0);
-    assert!(type_in(&mut machine, "read 3 \n").contains("sector 3 read"));
+    assert!(type_in(&mut machine, "read 3 \n").contains("sector 3:\n"));
 }
 
 #[test]
@@ -162,7 +186,7 @@ fn read_refuses_sectors_past_the_end_without_asking_the_device() {
         );
     }
     assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 0);
-    assert!(type_in(&mut machine, "read 7\n").contains("sector 7 read"));
+    assert!(type_in(&mut machine, "read 7\n").contains("sector 7:\n"));
 }
 
 #[test]

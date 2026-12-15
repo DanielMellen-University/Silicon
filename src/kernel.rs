@@ -291,6 +291,26 @@ fn uart_driver(a: &mut Assembler) {
     a.ret();
 }
 
+/// `parse_dec(a0 = text) -> a0 = value, a1 = end` reads leading decimal
+/// digits. No digits gives 0, with `a1` at the start.
+fn parse_dec(a: &mut Assembler) {
+    a.label("parse_dec");
+    a.li(T2, 0);
+    a.li(T1, 10);
+    a.label("parse_digit");
+    a.lbu(T0, 0, A0);
+    a.addi(T0, T0, -i64::from(b'0'));
+    a.bgeu(T0, T1, "parse_done");
+    a.mul(T2, T2, T1);
+    a.add(T2, T2, T0);
+    a.addi(A0, A0, 1);
+    a.j("parse_digit");
+    a.label("parse_done");
+    a.mv(A1, A0);
+    a.mv(A0, T2);
+    a.ret();
+}
+
 /// `put_hex(a0)` prints `0x` and the hex digits without leading zeros;
 /// `put_dec(a0)` prints an unsigned decimal.
 fn numbers(a: &mut Assembler) {
@@ -768,17 +788,8 @@ fn commands(a: &mut Assembler) {
     // timer handler has counted N more ticks.
     a.label("cmd_sleep");
     push(a, &[RA, S0, S1]);
-    a.li(S0, 0);
-    a.li(T1, 10);
-    a.label("sleep_digit");
-    a.lbu(T0, 0, A0);
-    a.addi(T0, T0, -i64::from(b'0'));
-    a.bgeu(T0, T1, "sleep_parsed");
-    a.mul(S0, S0, T1);
-    a.add(S0, S0, T0);
-    a.addi(A0, A0, 1);
-    a.j("sleep_digit");
-    a.label("sleep_parsed");
+    a.call("parse_dec");
+    a.mv(S0, A0);
     a.bnez(S0, "sleep_start");
     a.li(S0, 1);
     a.label("sleep_start");
@@ -953,6 +964,7 @@ pub fn program() -> Program {
     boot(&mut a);
     tasks(&mut a);
     uart_driver(&mut a);
+    parse_dec(&mut a);
     numbers(&mut a);
     vm(&mut a);
     traps(&mut a);

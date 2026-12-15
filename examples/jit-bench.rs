@@ -1,8 +1,9 @@
 //! Time the interpreter against the JIT on a compute loop, a
 //! memory-heavy sieve and the kernel boot, and report how well the block
-//! cache did.
+//! cache did. Each workload runs REPEATS times on each path and the
+//! median is reported.
 //!
-//! cargo run --release --example jit-bench [ITERATIONS]
+//! cargo run --release --example jit-bench [ITERATIONS] [REPEATS]
 
 use std::{env, time::Instant};
 
@@ -89,19 +90,52 @@ fn same(reference: &Cpu, cpu: &Cpu) -> bool {
 }
 
 /// Run `steps` on both paths from two fresh harts and print the result.
-fn compare(name: &str, steps: u64, make: impl Fn() -> Cpu) {
+/// CPU model, core count, operating system and profile of this run.
+fn host() -> String {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let field = |key: &str| {
+        cpuinfo
+            .lines()
+            .find(|line| line.starts_with(key))
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| value.trim().to_owned())
+    };
+    let model = field("model name").unwrap_or_else(|| "unknown CPU".to_owned());
+    let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    format!(
+        "host: {model}, {cpus} logical CPUs, {} {}, {profile} build",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+/// The median of `samples`, which is not empty.
+fn median(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+/// Seconds for one interpreter run of `steps`, draining UART output.
+fn time_interpreter(steps: u64, make: &impl Fn() -> Cpu) -> f64 {
     let mut reference = make();
     let start = Instant::now();
     for _ in 0..steps {
         reference.step_hart();
         reference.uart.drain_output();
     }
-    let interpreted = start.elapsed().as_secs_f64();
+    start.elapsed().as_secs_f64()
+}
 
+/// Seconds for one JIT run of `steps`, draining UART output as it goes.
+fn time_jit(steps: u64, make: &impl Fn() -> Cpu) -> (f64, Jit) {
     let mut cpu = make();
     let mut jit = Jit::new();
     let start = Instant::now();
-    // The same chunking for the kernel's console output.
     let mut left = steps;
     while left > 0 {
         let chunk = left.min(100_000);
@@ -109,10 +143,26 @@ fn compare(name: &str, steps: u64, make: impl Fn() -> Cpu) {
         cpu.uart.drain_output();
         left -= chunk;
     }
-    let jitted = start.elapsed().as_secs_f64();
+    (start.elapsed().as_secs_f64(), jit)
+}
+
+fn compare(name: &str, steps: u64, repeats: usize, make: impl Fn() -> Cpu) {
+    let interpreted = median(
+        (0..repeats)
+            .map(|_| time_interpreter(steps, &make))
+            .collect(),
+    );
+    let jitted = median((0..repeats).map(|_| time_jit(steps, &make).0).collect());
+    let jit = time_jit(steps, &make).1;
+    let mut reference = make();
+    for _ in 0..steps {
+        reference.step_hart();
+    }
+    let mut cpu = make();
+    Jit::new().run(&mut cpu, steps);
 
     let mips = |seconds: f64| steps as f64 / seconds / 1e6;
-    println!("{name}: {steps} steps");
+    println!("{name}: {steps} steps, median of {repeats}");
     println!(
         "  interpreter  {interpreted:.3} s, {:.1} MIPS",
         mips(interpreted)
@@ -154,8 +204,13 @@ fn main() {
     let iterations: u64 = env::args().nth(1).map_or(2_000_000, |arg| {
         arg.parse().expect("ITERATIONS is a number")
     });
+    println!("{}", host());
+    let repeats: usize = env::args()
+        .nth(2)
+        .map_or(5, |arg| arg.parse().expect("REPEATS is a number"));
+    assert!(repeats > 0, "REPEATS must be at least 1");
     let code = hash_loop(iterations as i64);
-    compare("hash loop", iterations * 11 + 4, || {
+    compare("hash loop", iterations * 11 + 4, repeats, || {
         let mut cpu = Cpu::new(64 * 1024, BASE);
         cpu.memory.write(BASE, &code).unwrap();
         cpu
@@ -174,10 +229,10 @@ fn main() {
         steps += 1;
     }
     assert_eq!(probe.reg(10), 6542, "primes below 65536");
-    compare("sieve", steps, make);
+    compare("sieve", steps, repeats, make);
 
     let image = kernel::image();
-    compare("kernel boot", 4_000_000, || {
+    compare("kernel boot", 4_000_000, repeats, || {
         Cpu::from_elf(&image, kernel::RAM_SIZE).unwrap()
     });
 }

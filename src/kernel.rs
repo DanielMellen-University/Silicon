@@ -463,6 +463,22 @@ fn tasks(a: &mut Assembler) {
 /// device and returns 0, or a nonzero [`DiskError`] code.
 fn disk_driver(a: &mut Assembler) {
     let base = virtio_blk::MMIO_BASE as i64;
+    // disk_open() -> a0: disk_init the first time, then just success.
+    a.label("disk_open");
+    push(a, &[RA]);
+    a.la(T0, "disk_ready");
+    a.ld(T1, 0, T0);
+    a.li(A0, DiskError::None as i64);
+    a.bnez(T1, "open_done");
+    a.call("disk_init");
+    a.bnez(A0, "open_done");
+    a.la(T0, "disk_ready");
+    a.li(T1, 1);
+    a.sd(T1, 0, T0);
+    a.label("open_done");
+    pop(a, &[RA]);
+    a.ret();
+
     a.label("disk_init");
     a.li(T0, base);
     a.li(T1, 0);
@@ -1254,7 +1270,7 @@ fn commands(a: &mut Assembler) {
     // disk: bring up the virtio block device and describe it.
     a.label("cmd_disk");
     push(a, &[RA, S0]);
-    a.call("disk_init");
+    a.call("disk_open");
     a.mv(S0, A0);
     a.bnez(A0, "disk_none");
     a.la_str(A0, "disk: virtio block device\nfeatures: ");
@@ -1682,6 +1698,11 @@ impl Machine {
         let address = self.program.label(name).unwrap() + index * 8;
         let bytes = self.cpu.memory.read(address, 8).unwrap();
         u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// Whether the kernel's disk driver has finished setting the device up.
+    pub fn disk_ready(&self) -> bool {
+        self.word("disk_ready", 0) != 0
     }
 
     /// The task slot the kernel is running right now.

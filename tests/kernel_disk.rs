@@ -81,6 +81,17 @@ fn disk_reports_the_capacity_of_whatever_image_is_attached() {
 }
 
 #[test]
+fn the_device_is_set_up_once_and_later_commands_reuse_it() {
+    let mut machine = booted();
+    assert!(!machine.disk_ready());
+    let first = type_in(&mut machine, "disk\n");
+    assert!(machine.disk_ready());
+    let status = machine.cpu().disk.as_ref().unwrap().status();
+    assert_eq!(type_in(&mut machine, "disk\n"), first);
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().status(), status);
+}
+
+#[test]
 fn disk_reports_a_bus_with_no_device() {
     let mut machine = Machine::boot_without_disk();
     assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);

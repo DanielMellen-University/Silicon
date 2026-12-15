@@ -30,10 +30,20 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 
 ## Build and test
 
+You need Rust stable (edition 2024) and Git. Nothing else is needed for the
+normal tests; the upstream RISC-V tests need a few more tools, see
+[below](#upstream-rv64-tests).
+
 ```sh
+git clone https://github.com/DanielMellen-University/Silicon.git
+cd Silicon
 cargo build
 cargo test
 ```
+
+`cargo test` builds the library, the examples and the integration tests and
+runs them. It covers the interpreter, devices, paging, the JIT, differential
+testing and the kernel console, tasks, disk and JIT boot.
 
 ## Reference interpreter
 

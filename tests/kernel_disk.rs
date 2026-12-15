@@ -210,6 +210,25 @@ fn cat_and_read_share_the_argument_checks() {
 }
 
 #[test]
+fn the_rings_wrap_around_after_many_reads() {
+    let mut machine = booted();
+    let image = demo_disk().image().to_vec();
+    for round in 0..40_usize {
+        let sector = (round * 3) % 8;
+        let output = type_in(&mut machine, &format!("read {sector}\n"));
+        assert_eq!(
+            dumped(&output, sector),
+            &image[sector * 512..(sector + 1) * 512],
+            "round {round}"
+        );
+    }
+    let disk = machine.cpu().disk.as_ref().unwrap();
+    assert_eq!(disk.read_count(), 40);
+    assert_eq!(disk.status() & status::FAILED, 0);
+    assert_eq!(machine.disk_requests(), 40);
+}
+
+#[test]
 fn read_wants_a_sector_number() {
     let mut machine = booted();
     for line in ["read", "read x", "read 3x", "read -1"] {

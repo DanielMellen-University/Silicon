@@ -1959,6 +1959,11 @@ impl Machine {
         u64::from_le_bytes(bytes.try_into().unwrap())
     }
 
+    /// Requests the kernel's disk driver has queued since it set the device up.
+    pub fn disk_requests(&self) -> u64 {
+        self.word("disk_avail", 0)
+    }
+
     /// Whether the kernel's disk driver has finished setting the device up.
     pub fn disk_ready(&self) -> bool {
         self.word("disk_ready", 0) != 0

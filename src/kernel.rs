@@ -12,6 +12,10 @@
 //! their own stacks, and the machine trap handler switches between the live
 //! ones round robin on every timer tick or `yield`.
 //!
+//! The kernel also drives the virtio block disk ([`crate::virtio_blk`]) with
+//! its own polled driver. `read N` and `cat N` print a sector as a hex dump or
+//! as text; [`demo_disk`] is the image every [`Machine`] boots with.
+//!
 //! ```
 //! use silicon::kernel::{Machine, Stop};
 //!
@@ -1884,6 +1888,20 @@ impl Machine {
     }
 
     /// Like [`Machine::boot`], with `disk` instead of the demo disk.
+    ///
+    /// ```
+    /// use silicon::kernel::{Machine, Stop};
+    /// use silicon::virtio_blk::VirtioBlk;
+    ///
+    /// let mut image = vec![0; 1024];
+    /// image[..5].copy_from_slice(b"hello");
+    /// let mut machine = Machine::boot_with_disk(VirtioBlk::from_image(image));
+    /// assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
+    /// machine.take_output();
+    /// machine.send("cat 0\n");
+    /// assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
+    /// assert_eq!(machine.take_output(), "cat 0\nhello\n> ");
+    /// ```
     pub fn boot_with_disk(disk: VirtioBlk) -> Self {
         Self::with_cpu(boot_cpu_with_disk(disk))
     }

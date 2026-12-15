@@ -2,6 +2,7 @@
 //! device in `silicon::virtio_blk`.
 
 use silicon::kernel::{Machine, STEP_BUDGET, Stop};
+use silicon::virtio_blk::status;
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -24,6 +25,15 @@ fn disk_finds_the_virtio_block_device() {
         type_in(&mut machine, "disk\n"),
         "disk\ndisk: virtio block device\n> "
     );
+}
+
+#[test]
+fn disk_announces_the_driver_to_the_device() {
+    let mut machine = booted();
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().status(), 0);
+    type_in(&mut machine, "disk\n");
+    let status = machine.cpu().disk.as_ref().unwrap().status();
+    assert_eq!(status, status::ACKNOWLEDGE | status::DRIVER);
 }
 
 #[test]

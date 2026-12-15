@@ -475,6 +475,15 @@ fn disk_driver(a: &mut Assembler) {
     a.lw(T1, reg::DEVICE_ID as i64, T0);
     a.li(T2, i64::from(virtio_blk::DEVICE_ID_BLOCK));
     a.bne(T1, T2, "disk_absent");
+    // Reset, then announce the driver: ACKNOWLEDGE, then DRIVER.
+    a.sw(ZERO, reg::STATUS as i64, T0);
+    a.li(T1, i64::from(virtio_blk::status::ACKNOWLEDGE));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.li(
+        T1,
+        i64::from(virtio_blk::status::ACKNOWLEDGE | virtio_blk::status::DRIVER),
+    );
+    a.sw(T1, reg::STATUS as i64, T0);
     a.li(A0, DiskError::None as i64);
     a.ret();
     a.label("disk_absent");

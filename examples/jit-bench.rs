@@ -214,7 +214,7 @@ fn table(rows: &[Row]) {
     println!("| --- | --- | --- | --- | --- | --- |");
     for row in rows {
         println!(
-            "| {} | {} | {:.1} MIPS | {:.1} MIPS | {:.1}x | {:.0}% |",
+            "| {} | {} | {:.1} MIPS | {:.1} MIPS | {:.1}x | {} |",
             row.name,
             row.steps,
             row.interpreter,

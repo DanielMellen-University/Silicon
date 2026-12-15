@@ -153,6 +153,7 @@ const HELP: &str = "commands:
   protect     store to a read-only page and recover
   disk        set up the virtio disk and describe it
   read N      read disk sector N and print it in hex
+  cat N       read disk sector N and print it as text
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
   kill N      stop task N
@@ -162,7 +163,7 @@ const HELP: &str = "commands:
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 18] = [
+const COMMANDS: [(&str, &str); 19] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -175,6 +176,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ("protect", "cmd_protect"),
     ("disk", "cmd_disk"),
     ("read", "cmd_read"),
+    ("cat", "cmd_cat"),
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
     ("kill", "cmd_kill"),
@@ -1446,11 +1448,12 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0, S1]);
     a.ret();
 
-    // fetch_sector(a0 = argument text) -> a0 = 0 and a1 = sector, or
-    // a0 != 0 after printing why not: no number, past the end, or a failed
-    // transfer. The sector is in the DMA buffer on success.
+    // fetch_sector(a0 = argument text, a1 = usage message) -> a0 = 0 and
+    // a1 = sector, or a0 != 0 after printing why not: no number, past the
+    // end, or a failed transfer. The sector is in the DMA buffer on success.
     a.label("fetch_sector");
-    push(a, &[RA, S0, S1]);
+    push(a, &[RA, S0, S1, S2]);
+    a.mv(S2, A1);
     a.mv(S1, A0);
     a.call("parse_dec");
     a.mv(S0, A0);
@@ -1475,7 +1478,7 @@ fn commands(a: &mut Assembler) {
     a.call("puts");
     a.j("fetch_bad");
     a.label("fetch_usage");
-    a.la_str(A0, "usage: read N\n");
+    a.mv(A0, S2);
     a.call("puts");
     a.j("fetch_bad");
     a.label("fetch_range");
@@ -1493,12 +1496,13 @@ fn commands(a: &mut Assembler) {
     a.label("fetch_bad");
     a.li(A0, 1);
     a.label("fetch_end");
-    pop(a, &[RA, S0, S1]);
+    pop(a, &[RA, S0, S1, S2]);
     a.ret();
 
     // read N: read sector N and print it.
     a.label("cmd_read");
     push(a, &[RA, S0]);
+    a.la_str(A1, "usage: read N\n");
     a.call("fetch_sector");
     a.bnez(A0, "read_end");
     a.mv(S0, A1);
@@ -1511,6 +1515,43 @@ fn commands(a: &mut Assembler) {
     a.call("dump_sector");
     a.label("read_end");
     pop(a, &[RA, S0]);
+    a.ret();
+
+    // cat N: print sector N as text up to its first zero byte.
+    a.label("cmd_cat");
+    push(a, &[RA, S0, S1]);
+    a.la_str(A1, "usage: cat N\n");
+    a.call("fetch_sector");
+    a.bnez(A0, "cat_end");
+    a.li(S0, 0);
+    a.li(S1, i64::from(b'\n'));
+    a.label("cat_next");
+    a.li(T0, SECTOR_SIZE as i64);
+    a.bgeu(S0, T0, "cat_done");
+    a.la(T0, "disk_dma");
+    a.add(T0, T0, S0);
+    a.lbu(A0, DMA_BUFFER, T0);
+    a.beqz(A0, "cat_done");
+    a.li(T1, i64::from(b'\n'));
+    a.beq(A0, T1, "cat_put");
+    a.li(T1, i64::from(b' '));
+    a.bltu(A0, T1, "cat_dot");
+    a.li(T1, 127);
+    a.bltu(A0, T1, "cat_put");
+    a.label("cat_dot");
+    a.li(A0, i64::from(b'.'));
+    a.label("cat_put");
+    a.mv(S1, A0);
+    a.call("putc");
+    a.addi(S0, S0, 1);
+    a.j("cat_next");
+    a.label("cat_done");
+    a.li(T0, i64::from(b'\n'));
+    a.beq(S1, T0, "cat_end");
+    a.mv(A0, T0);
+    a.call("putc");
+    a.label("cat_end");
+    pop(a, &[RA, S0, S1]);
     a.ret();
 
     // tasks: one line per live task.

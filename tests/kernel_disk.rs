@@ -1,7 +1,7 @@
 //! The kernel's virtio block driver, driven from the console against the
 //! device in `silicon::virtio_blk`.
 
-use silicon::kernel::{Machine, STEP_BUDGET, Stop, demo_disk};
+use silicon::kernel::{DEMO_GREETING, Machine, STEP_BUDGET, Stop, demo_disk};
 use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, SECTOR_SIZE, VirtioBlk, status};
 
 fn booted() -> Machine {
@@ -174,6 +174,39 @@ fn read_follows_the_sector_number_through_every_sector_of_the_disk() {
         );
     }
     assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 9);
+}
+
+#[test]
+fn cat_prints_the_greeting_sector_as_text() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "cat 0\n"),
+        format!("cat 0\n{DEMO_GREETING}> ")
+    );
+    assert_eq!(type_in(&mut machine, "cat 6\n"), "cat 6\nsector 6\n> ");
+}
+
+#[test]
+fn cat_shows_unprintable_bytes_as_dots_and_adds_a_missing_newline() {
+    let mut image = vec![0; 1024];
+    image[..10].copy_from_slice(b"ab\x01\x7f\xffcd\r z");
+    image[512..515].copy_from_slice(b"end");
+    let mut machine = Machine::boot_with_disk(VirtioBlk::from_image(image));
+    machine.run(STEP_BUDGET);
+    machine.take_output();
+    assert_eq!(type_in(&mut machine, "cat 0\n"), "cat 0\nab...cd. z\n> ");
+    assert_eq!(type_in(&mut machine, "cat 1\n"), "cat 1\nend\n> ");
+}
+
+#[test]
+fn cat_and_read_share_the_argument_checks() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "cat\n"), "cat\nusage: cat N\n> ");
+    assert_eq!(
+        type_in(&mut machine, "cat 8\n"),
+        "cat 8\nread: sector 8 is past the end, the disk has 8 sectors\n> "
+    );
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 0);
 }
 
 #[test]

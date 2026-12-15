@@ -60,6 +60,7 @@ fn help_lists_every_command() {
         "protect",
         "disk",
         "read N",
+        "cat N",
         "tasks",
         "spawn KIND",
         "yield",

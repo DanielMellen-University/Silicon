@@ -406,6 +406,23 @@ fn spinning_tasks_run_native_on_the_jit() {
 }
 
 #[test]
+fn disk_reads_run_native_and_reach_the_device_through_exits() {
+    if !NATIVE {
+        return;
+    }
+    let mut jit = Machine::boot_jit();
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    let before = jit.jit_stats().unwrap().exits(Exit::Device);
+    jit.send("read 1\nread 2\ncat 0\n");
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    let stats = jit.jit_stats().unwrap();
+    assert_eq!(jit.cpu().disk.as_ref().unwrap().read_count(), 3);
+    // Every UART and virtio register access leaves native code.
+    assert!(stats.exits(Exit::Device) - before > 3 * 15, "{stats:?}");
+    assert!(stats.native_share() > 0.8, "{stats:?}");
+}
+
+#[test]
 fn the_kernel_mostly_runs_native_and_leaves_native_code_for_traps_and_devices() {
     if !NATIVE {
         return;

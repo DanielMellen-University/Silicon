@@ -8,6 +8,10 @@
 //! boot banner and runs a line-based console over the serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
 //! connects the UART to host byte queues.
 //!
+//! The console is task 0. `spawn` starts up to three more tasks with
+//! their own stacks, and the machine trap handler switches between the live
+//! ones round robin on every timer tick or `yield`.
+//!
 //! ```
 //! use silicon::kernel::{Machine, Stop};
 //!
@@ -17,6 +21,11 @@
 //! machine.send("echo hi\n");
 //! machine.run(1_000_000);
 //! assert_eq!(machine.take_output(), "echo hi\nhi\n> ");
+//!
+//! machine.send("spawn\nsleep 4\n");
+//! machine.run(1_000_000);
+//! assert!(machine.task_count(1) > 0);
+//! assert_eq!(machine.current_task(), 0);
 //! ```
 
 use std::collections::VecDeque;

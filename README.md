@@ -303,6 +303,7 @@ runs the same task scripts on both paths and compares state after every
 chunk of steps.
 
 On a terminal, keys go straight to the kernel and Ctrl-D leaves.
+[docs/demo.md](docs/demo.md) walks through a recorded demo.
 `kernel::Machine` does the same from Rust: `send` types bytes, `run`
 steps until the kernel waits for input or halts, and `take_output` returns
 what it printed. `tests/kernel_console.rs` drives the console this way.

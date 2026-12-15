@@ -93,6 +93,29 @@ fn traps_and_faults_return_to_the_console_on_both_paths() {
 }
 
 #[test]
+fn task_commands_agree_on_both_paths() {
+    let printed = run_script(&[
+        "spawn",
+        "spawn yield",
+        "sleep 6",
+        "tasks",
+        "trace",
+        "yield",
+        "info",
+        "kill 1",
+        "sleep 3",
+        "tasks",
+        "trace",
+    ]);
+    assert_eq!(printed[0], "spawn\nspawned 1 (spin)\n> ");
+    assert!(printed[3].contains("1 spin ready runs "), "{}", printed[3]);
+    assert!(printed[3].contains("2 yield ready runs "), "{}", printed[3]);
+    assert!(printed[6].ends_with("tasks live: 3\n> "), "{}", printed[6]);
+    assert_eq!(printed[7], "kill 1\nkilled 1\n> ");
+    assert!(!printed[9].contains("1 spin"), "{}", printed[9]);
+}
+
+#[test]
 fn paging_commands_agree_on_both_paths() {
     let printed = run_script(&["vm", "vm", "protect", "vm"]);
     assert!(printed[0].contains("paging: sv39"), "{}", printed[0]);
@@ -201,6 +224,26 @@ fn commands_typed_at_fixed_steps_leave_both_paths_in_the_same_state() {
 }
 
 #[test]
+fn tasks_switching_mid_run_leave_both_paths_in_the_same_state() {
+    let script = [
+        (40_000, "spawn\n"),
+        (80_000, "spawn yield\n"),
+        (120_000, "tasks\n"),
+        (160_000, "yield\n"),
+        (200_000, "trace\n"),
+        (240_000, "kill 1\n"),
+        (280_000, "fault\n"),
+        (320_000, "tasks\n"),
+    ];
+    for chunk in [499, 997, 4_001] {
+        let output = lockstep(&script, 400_000, chunk, Jit::new());
+        assert!(output.contains("spawned 2 (yield)"), "{output}");
+        assert!(output.contains("killed 1"), "{output}");
+        assert!(output.contains("back from fault"), "{output}");
+    }
+}
+
+#[test]
 fn each_timer_interrupt_lands_on_the_same_step() {
     let handler = silicon::kernel::program().label("machine_trap").unwrap();
     let mut reference = boot_cpu();
@@ -223,7 +266,7 @@ fn each_timer_interrupt_lands_on_the_same_step() {
     }
 }
 
-const COMMANDS: [&str; 12] = [
+const COMMANDS: [&str; 18] = [
     "help\n",
     "echo seeded\n",
     "uptime\n",
@@ -234,13 +277,19 @@ const COMMANDS: [&str; 12] = [
     "fault\n",
     "vm\n",
     "protect\n",
+    "spawn\n",
+    "spawn yield\n",
+    "tasks\n",
+    "trace\n",
+    "yield\n",
+    "kill 1\n",
     "echp\u{8}o x\n",
     "nope\n",
 ];
 
 #[test]
 fn seeded_command_scripts_agree_on_both_paths() {
-    for seed in 1..=10 {
+    for seed in 1..=40 {
         let mut rng = Rng::new(seed);
         let mut at = 30_000;
         let mut script = Vec::new();
@@ -259,7 +308,7 @@ fn single_steps_around_each_timer_interrupt_agree() {
     let handler = silicon::kernel::program().label("machine_trap").unwrap();
     let mut probe = boot_cpu();
     let mut entries = Vec::new();
-    for step in 1..=9 * TIMER_INTERVAL {
+    for step in 1..=12 * TIMER_INTERVAL {
         probe.step_hart();
         if probe.pc() == handler {
             entries.push(step);
@@ -281,6 +330,21 @@ fn single_steps_around_each_timer_interrupt_agree() {
             assert!(found.is_empty(), "step {}: {}", step + 1, found.join("; "));
         }
     }
+}
+
+#[test]
+fn spinning_tasks_run_native_on_the_jit() {
+    if !NATIVE {
+        return;
+    }
+    let mut jit = Machine::boot_jit();
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    jit.send("spawn\nspawn yield\nsleep 10\n");
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    assert!(jit.task_count(1) > 1_000 && jit.task_count(2) > 0);
+    let stats = jit.jit_stats().unwrap();
+    assert!(stats.native_share() > 0.9, "{stats:?}");
+    assert!(jit.switches() >= 10, "{}", jit.switches());
 }
 
 #[test]

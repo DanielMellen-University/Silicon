@@ -16,6 +16,6 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 12. **JIT block cache and exits (done).** Reuses translated blocks, leaves JIT code on branches, traps and device access. Done when a loop runs from the cache, and a trap returns control to the emulator.
 13. **Differential testing (done).** Runs the same programs on interpreter and JIT and compares state. Done when riscv-tests and random instruction streams agree on both paths.
 14. **Kernel on the JIT (done).** Boots the kernel through the JIT. Done when the boot message and timer ticks match the interpreter run.
-15. **Kernel tasks or shell.** A minimal shell or switching between two tasks. Done when the kernel responds to a command or switches tasks.
+15. **Kernel tasks or shell (done, #14).** A minimal shell or switching between two tasks. Done when the kernel responds to a command or switches tasks.
 16. **Kernel disk driver.** Reads the virtio disk from the kernel. Done when the kernel reads a file or sector from disk and prints it.
 17. **Docs, benchmarks and demo.** README, interpreter against JIT speed, demo recording steps. Done when a new reader can run the tests and boot the kernel from the README.

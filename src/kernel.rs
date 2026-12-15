@@ -8,6 +8,10 @@
 //! boot banner and runs a line-based console over the serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
 //! connects the UART to host byte queues.
 //!
+//! The console is task 0. `spawn` starts up to three more tasks with
+//! their own stacks, and the machine trap handler switches between the live
+//! ones round robin on every timer tick or `yield`.
+//!
 //! ```
 //! use silicon::kernel::{Machine, Stop};
 //!
@@ -17,6 +21,11 @@
 //! machine.send("echo hi\n");
 //! machine.run(1_000_000);
 //! assert_eq!(machine.take_output(), "echo hi\nhi\n> ");
+//!
+//! machine.send("spawn\nsleep 4\n");
+//! machine.run(1_000_000);
+//! assert!(machine.task_count(1) > 0);
+//! assert_eq!(machine.current_task(), 0);
 //! ```
 
 use std::collections::VecDeque;
@@ -44,11 +53,23 @@ pub const STEP_BUDGET: u64 = 2_000_000;
 pub const TIMER_INTERVAL: u64 = 5_000;
 
 const STACK_SIZE: u64 = 0x1000;
+/// Task slots, the console task included. Slot 0 is the console and runs
+/// on the boot stack; every other slot gets a stack of its own.
+pub const MAX_TASKS: u64 = 4;
+/// Task ids of the most recent switches, kept in a ring.
+const TRACE_SIZE: u64 = 32;
+/// Switches the `trace` command prints.
+const TRACE_SHOWN: i64 = 16;
 const MTIME: u64 = CLINT_BASE + 0xbff8;
 const MTIMECMP: u64 = CLINT_BASE + 0x4000;
 /// `mie.MTIE`, and `mcause` for a machine timer interrupt.
 const MTIE: i64 = 1 << 7;
 const TIMER_CAUSE: i64 = i64::MIN | 7;
+/// `mie.MSIE`, and `mcause` for a machine software interrupt, which
+/// `yield` raises through the CLINT's `msip` register.
+const MSIE: i64 = 1 << 3;
+const SOFTWARE_CAUSE: i64 = i64::MIN | 3;
+const MSIP: u64 = CLINT_BASE;
 const MIE: u16 = 0x304;
 const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
@@ -124,16 +145,21 @@ const HELP: &str = "commands:
   uptime      mtime since boot
   ticks       timer interrupts since boot
   sleep N     wait for N timer interrupts
-  info        trap vector, stack and trap count
+  info        trap vector, stack, trap count and live tasks
   trap        raise a breakpoint and recover
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
+  tasks       list tasks with their switches and counts
+  spawn KIND  start a task: spin or yield
+  kill N      stop task N
+  yield       switch to the next task
+  trace       the last task switches, oldest first
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 16] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -144,11 +170,16 @@ const COMMANDS: [(&str, &str); 11] = [
     ("fault", "cmd_fault"),
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
+    ("tasks", "cmd_tasks"),
+    ("spawn", "cmd_spawn"),
+    ("kill", "cmd_kill"),
+    ("yield", "cmd_yield"),
+    ("trace", "cmd_trace"),
     ("halt", "cmd_halt"),
 ];
 
 /// Stack frame size for saving `regs`, keeping `sp` 16-byte aligned.
-fn frame(regs: &[Reg]) -> i64 {
+const fn frame(regs: &[Reg]) -> i64 {
     (regs.len() * 8).next_multiple_of(16) as i64
 }
 
@@ -186,13 +217,14 @@ fn boot(a: &mut Assembler) {
     a.la(T0, "machine_trap");
     a.csrw(MTVEC, T0);
     a.call("uart_init");
+    a.call("sched_init");
     a.call("vm_init");
     a.li(T0, DELEGATED);
     a.csrw(MEDELEG, T0);
     a.la(T0, "trap_vector");
     a.csrw(STVEC, T0);
     a.call("timer_arm");
-    a.li(T0, MTIE);
+    a.li(T0, MTIE | MSIE);
     a.csrs(MIE, T0);
     a.li(T0, MPP);
     a.csrc(MSTATUS, T0);
@@ -223,6 +255,205 @@ fn boot(a: &mut Assembler) {
 
     a.label("halt");
     a.j("halt");
+}
+
+/// What each task slot runs, by `task_kind` value.
+const KINDS: [&str; 3] = ["shell", "spin", "yield"];
+/// `task_kind` values and the `spawn` words that create them.
+const KIND_SPIN: i64 = 1;
+const KIND_YIELD: i64 = 2;
+const SPAWNABLE: [(&str, i64); 2] = [("spin", KIND_SPIN), ("yield", KIND_YIELD)];
+/// Entry point of each kind: a label, with `shell` (0) having none.
+const ENTRIES: [&str; 3] = ["halt", "task_spin", "task_yield"];
+
+/// A saved task context, lowest address first: `ra`, `s0` to `s11`,
+/// then the CSRs in [`CONTEXT_CSRS`]. Above it, on the same stack, sits the trap frame the
+/// machine trap handler pops on its way out.
+const CONTEXT_REGS: [Reg; 13] = [RA, S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11];
+/// CSRs saved after the registers. A trap handler that a task is inside
+/// when the timer fires must find its own `sepc`, `scause` and `stval`
+/// again when it runs on.
+const CONTEXT_CSRS: [u16; 4] = [MEPC, SEPC, SCAUSE, STVAL];
+const CONTEXT_MEPC: i64 = 13 * 8;
+const CONTEXT: i64 = frame(&[RA; 17]);
+const TRAP_FRAME: i64 = frame(&TRAP_SAVED);
+/// Offset of `a0` inside the trap frame, where a new task finds its id.
+const TRAP_A0: i64 = 8 * 8;
+
+/// Load word `id` of the task table `table` into `dst`. Clobbers `T6`.
+fn load_slot(a: &mut Assembler, dst: Reg, table: &str, id: Reg) {
+    a.la(dst, table);
+    a.slli(T6, id, 3);
+    a.add(dst, dst, T6);
+    a.ld(dst, 0, dst);
+}
+
+/// Store `src` in word `id` of the task table `table`. Clobbers `tmp` and `T6`.
+fn store_slot(a: &mut Assembler, src: Reg, table: &str, id: Reg, tmp: Reg) {
+    a.la(tmp, table);
+    a.slli(T6, id, 3);
+    a.add(tmp, tmp, T6);
+    a.sd(src, 0, tmp);
+}
+
+/// Task bookkeeping. `sched_init` makes the console task 0, live and
+/// current.
+fn tasks(a: &mut Assembler) {
+    a.label("sched_init");
+    a.la(T0, "task_live");
+    a.li(T1, 1);
+    a.sd(T1, 0, T0);
+    a.la(T0, "task_runs");
+    a.sd(T1, 0, T0);
+    a.ret();
+
+    // task_create(a0 = kind) -> a0 = id, or -1 when every slot is taken.
+    // The new task's stack gets a context and a trap frame, so the first
+    // switch to it pops them and `mret`s into its entry point with its id
+    // in `a0`.
+    a.label("task_create");
+    a.li(T0, 1);
+    a.label("create_find");
+    a.li(T1, MAX_TASKS as i64);
+    a.bgeu(T0, T1, "create_full");
+    load_slot(a, T2, "task_live", T0);
+    a.beqz(T2, "create_found");
+    a.addi(T0, T0, 1);
+    a.j("create_find");
+    a.label("create_full");
+    a.li(A0, -1);
+    a.ret();
+    a.label("create_found");
+    a.la(T1, "task_stacks");
+    a.li(T2, STACK_SIZE as i64);
+    a.mul(T2, T2, T0);
+    a.add(T1, T1, T2);
+    a.addi(T1, T1, -(CONTEXT + TRAP_FRAME));
+    a.li(T2, 0);
+    a.label("create_zero");
+    a.add(T3, T1, T2);
+    a.sd(ZERO, 0, T3);
+    a.addi(T2, T2, 8);
+    a.li(T3, CONTEXT + TRAP_FRAME);
+    a.bltu(T2, T3, "create_zero");
+    a.la(T2, "machine_trap_return");
+    a.sd(T2, 0, T1);
+    a.la(T2, "task_entries");
+    a.slli(T3, A0, 3);
+    a.add(T2, T2, T3);
+    a.ld(T2, 0, T2);
+    a.sd(T2, CONTEXT_MEPC, T1);
+    a.sd(T0, CONTEXT + TRAP_A0, T1);
+    store_slot(a, T1, "task_sp", T0, T2);
+    store_slot(a, A0, "task_kind", T0, T2);
+    store_slot(a, ZERO, "task_count", T0, T2);
+    store_slot(a, ZERO, "task_runs", T0, T2);
+    a.li(T1, 1);
+    store_slot(a, T1, "task_live", T0, T2);
+    a.mv(A0, T0);
+    a.ret();
+
+    // live_tasks() -> a0, the number of occupied task slots.
+    a.label("live_tasks");
+    a.la(T0, "task_live");
+    a.li(T1, MAX_TASKS as i64);
+    a.li(A0, 0);
+    a.label("live_next");
+    a.beqz(T1, "live_done");
+    a.ld(T2, 0, T0);
+    a.sltu(T2, ZERO, T2);
+    a.add(A0, A0, T2);
+    a.addi(T0, T0, 8);
+    a.addi(T1, T1, -1);
+    a.j("live_next");
+    a.label("live_done");
+    a.ret();
+
+    // task_switch: the one place the CPU changes tasks. It runs inside the
+    // machine trap handler, so the interrupted task's caller-saved registers
+    // are already in its trap frame. Save the rest of its context, switch
+    // stacks to the next live slot in round-robin order and restore that
+    // task's context. It returns on the new stack, to wherever the new
+    // task last called it from.
+    a.label("task_switch");
+    a.la(T0, "current");
+    a.ld(T1, 0, T0);
+    a.mv(T2, T1);
+    a.label("switch_pick");
+    a.addi(T2, T2, 1);
+    a.li(T3, MAX_TASKS as i64);
+    a.bltu(T2, T3, "switch_try");
+    a.li(T2, 0);
+    a.label("switch_try");
+    a.beq(T2, T1, "switch_done");
+    load_slot(a, T4, "task_live", T2);
+    a.beqz(T4, "switch_pick");
+    a.addi(SP, SP, -CONTEXT);
+    for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
+        a.sd(reg, slot as i64 * 8, SP);
+    }
+    for (slot, csr) in CONTEXT_CSRS.into_iter().enumerate() {
+        a.csrr(T3, csr);
+        a.sd(T3, CONTEXT_MEPC + slot as i64 * 8, SP);
+    }
+    store_slot(a, SP, "task_sp", T1, T4);
+    a.sd(T2, 0, T0);
+    a.la(T3, "trace_len");
+    a.ld(T4, 0, T3);
+    a.andi(T5, T4, TRACE_SIZE as i64 - 1);
+    a.la(T6, "trace");
+    a.add(T6, T6, T5);
+    a.sb(T2, 0, T6);
+    a.addi(T4, T4, 1);
+    a.sd(T4, 0, T3);
+    load_slot(a, T3, "task_runs", T2);
+    a.addi(T3, T3, 1);
+    store_slot(a, T3, "task_runs", T2, T4);
+    load_slot(a, SP, "task_sp", T2);
+    for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
+        a.ld(reg, slot as i64 * 8, SP);
+    }
+    for (slot, csr) in CONTEXT_CSRS.into_iter().enumerate() {
+        a.ld(T3, CONTEXT_MEPC + slot as i64 * 8, SP);
+        a.csrw(csr, T3);
+    }
+    a.addi(SP, SP, CONTEXT);
+    a.label("switch_done");
+    a.ret();
+
+    // A task that counts in a callee-saved register and publishes the
+    // count, so a switch that loses a register shows up as a count that
+    // goes backwards.
+    a.label("task_spin");
+    a.la(S0, "task_count");
+    a.slli(T0, A0, 3);
+    a.add(S0, S0, T0);
+    a.li(S1, 0);
+    a.label("spin_loop");
+    a.addi(S1, S1, 1);
+    a.sd(S1, 0, S0);
+    a.j("spin_loop");
+
+    // A task that gives up the CPU after every pass instead of waiting
+    // for the timer, so it counts once per turn.
+    a.label("task_yield");
+    a.la(S0, "task_count");
+    a.slli(T0, A0, 3);
+    a.add(S0, S0, T0);
+    a.li(S1, 0);
+    a.label("yield_loop");
+    a.addi(S1, S1, 1);
+    a.sd(S1, 0, S0);
+    a.call("yield_now");
+    a.j("yield_loop");
+
+    // yield_now: raise a machine software interrupt. The handler runs
+    // before the next instruction and is where the task switch happens.
+    a.label("yield_now");
+    a.li(T0, MSIP as i64);
+    a.li(T1, 1);
+    a.sw(T1, 0, T0);
+    a.ret();
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -274,6 +505,26 @@ fn uart_driver(a: &mut Assembler) {
     a.j("puts_next");
     a.label("puts_done");
     pop(a, &[RA, S0]);
+    a.ret();
+}
+
+/// `parse_dec(a0 = text) -> a0 = value, a1 = end` reads leading decimal
+/// digits. No digits gives 0, with `a1` at the start.
+fn parse_dec(a: &mut Assembler) {
+    a.label("parse_dec");
+    a.li(T2, 0);
+    a.li(T1, 10);
+    a.label("parse_digit");
+    a.lbu(T0, 0, A0);
+    a.addi(T0, T0, -i64::from(b'0'));
+    a.bgeu(T0, T1, "parse_done");
+    a.mul(T2, T2, T1);
+    a.add(T2, T2, T0);
+    a.addi(A0, A0, 1);
+    a.j("parse_digit");
+    a.label("parse_done");
+    a.mv(A1, A0);
+    a.mv(A0, T2);
     a.ret();
 }
 
@@ -434,8 +685,16 @@ fn traps(a: &mut Assembler) {
     a.addi(T1, T1, 1);
     a.sd(T1, 0, T0);
     a.call("timer_arm");
+    a.call("task_switch");
     a.j("machine_trap_return");
     a.label("machine_not_timer");
+    a.li(T0, SOFTWARE_CAUSE);
+    a.bne(S0, T0, "machine_not_software");
+    a.li(T0, MSIP as i64);
+    a.sw(ZERO, 0, T0);
+    a.call("task_switch");
+    a.j("machine_trap_return");
+    a.label("machine_not_software");
     a.bltz(S0, "machine_interrupt");
     report_exception(a, &MACHINE);
 
@@ -754,17 +1013,8 @@ fn commands(a: &mut Assembler) {
     // timer handler has counted N more ticks.
     a.label("cmd_sleep");
     push(a, &[RA, S0, S1]);
-    a.li(S0, 0);
-    a.li(T1, 10);
-    a.label("sleep_digit");
-    a.lbu(T0, 0, A0);
-    a.addi(T0, T0, -i64::from(b'0'));
-    a.bgeu(T0, T1, "sleep_parsed");
-    a.mul(S0, S0, T1);
-    a.add(S0, S0, T0);
-    a.addi(A0, A0, 1);
-    a.j("sleep_digit");
-    a.label("sleep_parsed");
+    a.call("parse_dec");
+    a.mv(S0, A0);
     a.bnez(S0, "sleep_start");
     a.li(S0, 1);
     a.label("sleep_start");
@@ -798,6 +1048,10 @@ fn commands(a: &mut Assembler) {
     a.call("puts");
     a.la(T0, "trap_count");
     a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.la_str(A0, "\ntasks live: ");
+    a.call("puts");
+    a.call("live_tasks");
     a.call("put_dec");
     a.li(A0, i64::from(b'\n'));
     a.call("putc");
@@ -883,6 +1137,170 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // tasks: one line per live task.
+    a.label("cmd_tasks");
+    push(a, &[RA, S0]);
+    a.la_str(A0, "tasks:\n");
+    a.call("puts");
+    a.li(S0, 0);
+    a.label("tasks_next");
+    a.li(T0, MAX_TASKS as i64);
+    a.bgeu(S0, T0, "tasks_done");
+    load_slot(a, T0, "task_live", S0);
+    a.beqz(T0, "tasks_skip");
+    a.la_str(A0, "  ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    load_slot(a, T1, "task_kind", S0);
+    a.la(T0, "kind_names");
+    a.slli(T1, T1, 3);
+    a.add(T0, T0, T1);
+    a.ld(A0, 0, T0);
+    a.call("puts");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.la(T0, "current");
+    a.ld(T0, 0, T0);
+    a.la_str(A0, "ready");
+    a.bne(S0, T0, "tasks_state");
+    a.la_str(A0, "running");
+    a.label("tasks_state");
+    a.call("puts");
+    a.la_str(A0, " runs ");
+    a.call("puts");
+    load_slot(a, A0, "task_runs", S0);
+    a.call("put_dec");
+    a.la_str(A0, " count ");
+    a.call("puts");
+    load_slot(a, A0, "task_count", S0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.label("tasks_skip");
+    a.addi(S0, S0, 1);
+    a.j("tasks_next");
+    a.label("tasks_done");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    // spawn [KIND]: create a task. No argument means spin.
+    a.label("cmd_spawn");
+    push(a, &[RA, S0, S1]);
+    a.mv(S0, A0);
+    a.li(S1, KIND_SPIN);
+    a.lbu(T0, 0, S0);
+    a.beqz(T0, "spawn_go");
+    for (name, kind) in SPAWNABLE {
+        a.mv(A0, S0);
+        a.la_str(A1, name);
+        a.call("match_word");
+        a.li(S1, kind);
+        a.bnez(A0, "spawn_go");
+    }
+    a.la_str(
+        A0,
+        &format!(
+            "usage: spawn {}\n",
+            SPAWNABLE.map(|(name, _)| name).join("|")
+        ),
+    );
+    a.call("puts");
+    a.j("spawn_done");
+    a.label("spawn_go");
+    a.mv(A0, S1);
+    a.call("task_create");
+    a.bltz(A0, "spawn_full");
+    a.j("spawn_made");
+    a.label("spawn_full");
+    a.la_str(A0, "no free task slot\n");
+    a.call("puts");
+    a.j("spawn_done");
+    a.label("spawn_made");
+    a.mv(S0, A0);
+    a.la_str(A0, "spawned ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " (");
+    a.call("puts");
+    load_slot(a, T1, "task_kind", S0);
+    a.la(T0, "kind_names");
+    a.slli(T1, T1, 3);
+    a.add(T0, T0, T1);
+    a.ld(A0, 0, T0);
+    a.call("puts");
+    a.la_str(A0, ")\n");
+    a.call("puts");
+    a.label("spawn_done");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    // trace: the task ids of the last switches, oldest first. The length is
+    // read once, so switches that land while printing do not shift it.
+    a.label("cmd_trace");
+    push(a, &[RA, S0, S1]);
+    a.la_str(A0, "trace:");
+    a.call("puts");
+    a.la(T0, "trace_len");
+    a.ld(S1, 0, T0);
+    a.li(T1, TRACE_SHOWN);
+    a.mv(S0, ZERO);
+    a.bltu(S1, T1, "trace_next");
+    a.sub(S0, S1, T1);
+    a.label("trace_next");
+    a.bgeu(S0, S1, "trace_done");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.andi(T0, S0, TRACE_SIZE as i64 - 1);
+    a.la(T1, "trace");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("put_dec");
+    a.addi(S0, S0, 1);
+    a.j("trace_next");
+    a.label("trace_done");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    // kill N: free a task slot other than the console's. The task stops
+    // being scheduled and its stack is reused by the next spawn.
+    a.label("cmd_kill");
+    push(a, &[RA, S0]);
+    a.call("parse_dec");
+    a.mv(S0, A0);
+    a.beqz(S0, "kill_bad");
+    a.li(T0, MAX_TASKS as i64);
+    a.bgeu(S0, T0, "kill_bad");
+    load_slot(a, T1, "task_live", S0);
+    a.beqz(T1, "kill_bad");
+    store_slot(a, ZERO, "task_live", S0, T2);
+    a.la_str(A0, "killed ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.j("kill_done");
+    a.label("kill_bad");
+    a.la_str(A0, "no such task\n");
+    a.call("puts");
+    a.label("kill_done");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    a.label("cmd_yield");
+    push(a, &[RA]);
+    a.call("yield_now");
+    a.la_str(A0, "yielded\n");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
+
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");
     a.call("puts");
@@ -898,6 +1316,14 @@ fn data(a: &mut Assembler) {
     for index in 0..CAUSES.len() {
         a.address(&format!("cause_{index}"));
     }
+    a.label("kind_names");
+    for index in 0..KINDS.len() {
+        a.address(&format!("kind_{index}"));
+    }
+    a.label("task_entries");
+    for entry in ENTRIES {
+        a.address(entry);
+    }
     a.label("command_table");
     for (name, handler) in COMMANDS {
         a.address(&format!("name_{name}"));
@@ -908,6 +1334,10 @@ fn data(a: &mut Assembler) {
     for (index, cause) in CAUSES.iter().enumerate() {
         a.label(&format!("cause_{index}"));
         a.asciz(cause);
+    }
+    for (index, kind) in KINDS.iter().enumerate() {
+        a.label(&format!("kind_{index}"));
+        a.asciz(kind);
     }
     for (name, _) in COMMANDS {
         a.label(&format!("name_{name}"));
@@ -922,6 +1352,15 @@ fn data(a: &mut Assembler) {
     a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
+    a.bss("task_live", MAX_TASKS * 8, 8);
+    a.bss("task_sp", MAX_TASKS * 8, 8);
+    a.bss("task_kind", MAX_TASKS * 8, 8);
+    a.bss("task_count", MAX_TASKS * 8, 8);
+    a.bss("task_runs", MAX_TASKS * 8, 8);
+    a.bss("current", 8, 8);
+    a.bss("trace", TRACE_SIZE, 8);
+    a.bss("trace_len", 8, 8);
+    a.bss("task_stacks", (MAX_TASKS - 1) * STACK_SIZE, 16);
     a.bss("stack", STACK_SIZE, 16);
     a.bss("stack_top", 0, 16);
     a.bss("bss_end", 0, 8);
@@ -931,7 +1370,9 @@ fn data(a: &mut Assembler) {
 pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
+    tasks(&mut a);
     uart_driver(&mut a);
+    parse_dec(&mut a);
     numbers(&mut a);
     vm(&mut a);
     traps(&mut a);
@@ -1036,6 +1477,42 @@ impl Machine {
         let address = self.program.label("ticks").unwrap();
         let bytes = self.cpu.memory.read(address, 8).unwrap();
         u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// The `index`th 64-bit word at the kernel label `name`.
+    fn word(&self, name: &str, index: u64) -> u64 {
+        let address = self.program.label(name).unwrap() + index * 8;
+        let bytes = self.cpu.memory.read(address, 8).unwrap();
+        u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// The task slot the kernel is running right now.
+    pub fn current_task(&self) -> u64 {
+        self.word("current", 0)
+    }
+
+    /// Whether task slot `id` holds a task.
+    pub fn task_live(&self, id: u64) -> bool {
+        id < MAX_TASKS && self.word("task_live", id) != 0
+    }
+
+    /// How far task `id` has counted. Spinning tasks count on every pass of
+    /// their loop.
+    pub fn task_count(&self, id: u64) -> u64 {
+        assert!(id < MAX_TASKS);
+        self.word("task_count", id)
+    }
+
+    /// How many times the kernel has switched to task `id`, counting the
+    /// console's start at boot.
+    pub fn task_runs(&self, id: u64) -> u64 {
+        assert!(id < MAX_TASKS);
+        self.word("task_runs", id)
+    }
+
+    /// Task switches since boot.
+    pub fn switches(&self) -> u64 {
+        self.word("trace_len", 0)
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.
@@ -1149,6 +1626,58 @@ mod tests {
             uart
         );
         assert!((UNMAPPED as u64) < PLIC_BASE && page(UNMAPPED as u64) != page(CLINT_BASE));
+    }
+
+    #[test]
+    fn the_task_table_and_stacks_sit_inside_bss() {
+        let program = program();
+        let label = |name: &str| program.label(name).unwrap();
+        for table in ["task_live", "task_sp", "task_kind", "task_count"] {
+            assert_eq!(label(table) % 8, 0, "{table}");
+            assert!(label(table) >= label("bss_start") && label(table) < label("bss_end"));
+        }
+        let stacks = label("task_stacks");
+        assert_eq!(stacks % 16, 0);
+        assert_eq!(label("stack") - stacks, (MAX_TASKS - 1) * STACK_SIZE);
+        assert!(program.end() <= RAM_SIZE as u64);
+    }
+
+    #[test]
+    fn the_console_is_the_only_task_after_boot() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        assert_eq!(machine.current_task(), 0);
+        assert!(machine.task_live(0));
+        assert!((1..=MAX_TASKS).all(|id| !machine.task_live(id)));
+    }
+
+    #[test]
+    fn the_saved_context_holds_every_register_and_csr_it_names() {
+        assert_eq!(CONTEXT_REGS.len() as i64 * 8, CONTEXT_MEPC);
+        let slots = CONTEXT_REGS.len() + CONTEXT_CSRS.len();
+        assert_eq!(CONTEXT, frame(&vec![RA; slots]));
+        assert_eq!(CONTEXT % 16, 0);
+        assert_eq!(TRAP_FRAME % 16, 0);
+        assert_eq!(TRAP_SAVED[(TRAP_A0 / 8) as usize], A0);
+        assert!((CONTEXT + TRAP_FRAME) as u64 <= STACK_SIZE);
+    }
+
+    #[test]
+    fn a_switched_out_task_keeps_its_stack_pointer_inside_its_own_stack() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        machine.send("spawn\nspawn yield\nspawn\nsleep 9\n");
+        machine.run(STEP_BUDGET);
+        let stacks = machine.program().label("task_stacks").unwrap();
+        for id in 1..MAX_TASKS {
+            let sp = machine.word("task_sp", id);
+            let (low, high) = (stacks + (id - 1) * STACK_SIZE, stacks + id * STACK_SIZE);
+            assert!(
+                sp >= low && sp < high,
+                "task {id}: {sp:#x} outside {low:#x}..{high:#x}"
+            );
+            assert_eq!(sp % 16, 0, "task {id}");
+        }
     }
 
     #[test]

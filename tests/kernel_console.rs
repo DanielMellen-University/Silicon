@@ -58,6 +58,10 @@ fn help_lists_every_command() {
         "fault",
         "vm",
         "protect",
+        "tasks",
+        "spawn KIND",
+        "yield",
+        "trace",
         "halt",
     ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");
@@ -173,7 +177,8 @@ fn info_reports_the_trap_vector_stack_and_trap_count() {
     let sp = u64::from_str_radix(lines[3].strip_prefix("stack pointer: 0x").unwrap(), 16).unwrap();
     assert!(sp > label(&machine, "stack") && sp < label(&machine, "stack_top"));
     assert_eq!(lines[4], "traps taken: 0");
-    assert_eq!(lines[5], "> ");
+    assert_eq!(lines[5], "tasks live: 1");
+    assert_eq!(lines[6], "> ");
 
     type_in(&mut machine, "trap\n");
     type_in(&mut machine, "fault\n");

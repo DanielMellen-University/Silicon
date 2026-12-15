@@ -95,6 +95,16 @@ cargo run --release --example kernel
 Keys go straight to the kernel. Type commands one at a time, for example
 `disk`, `cat 0`, `spawn`, `sleep 3`, `tasks`, then `halt`. Ctrl-D leaves.
 
+## Checking the two paths agree
+
+```sh
+cargo run --release --example difftest -- 1 50
+```
+
+This runs 50 random guests on the interpreter and the JIT and reports any
+difference. The differential tests in `cargo test` do the same for 200
+seeds in each of four modes.
+
 ## Suggested order
 
 1. `cargo test` and let the summary lines scroll by.

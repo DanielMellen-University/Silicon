@@ -455,6 +455,9 @@ git -C "$upstream" checkout --detach FETCH_HEAD
 tests/riscv/run.sh "$upstream"
 ```
 
+The script builds each test with the cross assembler and linker, runs it on
+both paths and prints `Passed: 68; failed: 0` when all pass.
+
 Set `RISCV_PREFIX` if the cross assembler and linker use a different
 prefix, and `HOST_CC` to choose a different preprocessor. No RISC-V host,
 kernel or C library is needed.

@@ -38,6 +38,7 @@ use crate::{
     jit::{Jit, Stats},
     plic::{PLIC_BASE, PLIC_SIZE},
     uart,
+    virtio_blk::{SECTOR_SIZE, VirtioBlk},
 };
 
 /// Address the kernel image loads and starts at.
@@ -1392,7 +1393,38 @@ pub fn image() -> Vec<u8> {
 /// ready to step. [`Machine`] wraps one; [`crate::difftest`] takes them
 /// directly.
 pub fn boot_cpu() -> Cpu {
-    Cpu::from_elf(&image(), RAM_SIZE).expect("the kernel image loads")
+    boot_cpu_with_disk(demo_disk())
+}
+
+/// Like [`boot_cpu`], with `disk` on the virtio bus.
+pub fn boot_cpu_with_disk(disk: VirtioBlk) -> Cpu {
+    Cpu::from_elf(&image(), RAM_SIZE)
+        .expect("the kernel image loads")
+        .with_disk(disk)
+}
+
+/// Sectors on the demo disk.
+pub const DEMO_SECTORS: usize = 8;
+
+/// The text in sector 0 of the demo disk.
+pub const DEMO_GREETING: &str =
+    "Silicon demo disk\nThis sector was read by the kernel's virtio block driver.\n";
+
+/// The disk every [`Machine`] starts with: sector 0 is a short text, sector 1
+/// counts bytes 0 to 255 twice, and every later sector starts with its own
+/// number as text.
+pub fn demo_disk() -> VirtioBlk {
+    let mut image = vec![0; DEMO_SECTORS * SECTOR_SIZE];
+    image[..DEMO_GREETING.len()].copy_from_slice(DEMO_GREETING.as_bytes());
+    for (index, byte) in image[SECTOR_SIZE..2 * SECTOR_SIZE].iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    for sector in 2..DEMO_SECTORS {
+        let text = format!("sector {sector}\n");
+        let start = sector * SECTOR_SIZE;
+        image[start..start + text.len()].copy_from_slice(text.as_bytes());
+    }
+    VirtioBlk::from_image(image)
 }
 
 /// Why [`Machine::run`] returned.
@@ -1426,8 +1458,13 @@ impl Default for Machine {
 impl Machine {
     /// Load the kernel ELF image and stop at its entry point.
     pub fn boot() -> Self {
+        Self::boot_with_disk(demo_disk())
+    }
+
+    /// Like [`Machine::boot`], with `disk` instead of the demo disk.
+    pub fn boot_with_disk(disk: VirtioBlk) -> Self {
         Self {
-            cpu: boot_cpu(),
+            cpu: boot_cpu_with_disk(disk),
             program: program(),
             input: VecDeque::new(),
             output: Vec::new(),
@@ -1678,6 +1715,30 @@ mod tests {
             );
             assert_eq!(sp % 16, 0, "task {id}");
         }
+    }
+
+    #[test]
+    fn the_demo_disk_holds_the_greeting_a_byte_ramp_and_numbered_sectors() {
+        let disk = demo_disk();
+        assert_eq!(disk.capacity_sectors(), DEMO_SECTORS as u64);
+        let mut sector = [0; SECTOR_SIZE];
+        disk.read_sectors(0, &mut sector).unwrap();
+        assert!(sector.starts_with(DEMO_GREETING.as_bytes()));
+        assert!(sector[DEMO_GREETING.len()..].iter().all(|&b| b == 0));
+        disk.read_sectors(1, &mut sector).unwrap();
+        assert!(sector.iter().enumerate().all(|(i, &b)| b == i as u8));
+        disk.read_sectors(5, &mut sector).unwrap();
+        assert!(sector.starts_with(b"sector 5\n"));
+    }
+
+    #[test]
+    fn every_machine_boots_with_the_demo_disk_on_the_bus() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        let disk = machine.cpu().disk.as_ref().unwrap();
+        assert_eq!(disk.image(), demo_disk().image());
+        assert_eq!(disk.read_count(), 0);
+        assert!(boot_cpu().disk.is_some());
     }
 
     #[test]

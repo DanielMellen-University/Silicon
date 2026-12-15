@@ -116,6 +116,29 @@ fn task_commands_agree_on_both_paths() {
 }
 
 #[test]
+fn disk_commands_print_the_same_sectors_on_both_paths() {
+    let printed = run_script(&[
+        "disk", "read 0", "cat 0", "read 1", "read 9", "cat", "read 7", "cat 5", "disk",
+    ]);
+    assert!(printed[0].ends_with("sectors: 8\n> "), "{}", printed[0]);
+    assert!(
+        printed[1].contains(" |Silicon demo dis|\n"),
+        "{}",
+        printed[1]
+    );
+    assert!(
+        printed[2].contains("virtio block driver.\n> "),
+        "{}",
+        printed[2]
+    );
+    assert!(printed[3].contains("00f0: f0 f1 f2"), "{}", printed[3]);
+    assert!(printed[4].contains("past the end"), "{}", printed[4]);
+    assert_eq!(printed[5], "cat\nusage: cat N\n> ");
+    assert_eq!(printed[7], "cat 5\nsector 5\n> ");
+    assert_eq!(printed[0], printed[8]);
+}
+
+#[test]
 fn paging_commands_agree_on_both_paths() {
     let printed = run_script(&["vm", "vm", "protect", "vm"]);
     assert!(printed[0].contains("paging: sv39"), "{}", printed[0]);
@@ -203,6 +226,16 @@ fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64, mut jit: Jit) -> Str
             start + chunk,
             found.join("; ")
         );
+        let disk = |cpu: &silicon::cpu::Cpu| {
+            let disk = cpu.disk.as_ref().unwrap();
+            (disk.read_count(), disk.status(), disk.interrupt_status())
+        };
+        assert_eq!(
+            disk(&cpu),
+            disk(&reference),
+            "disk at step {}",
+            start + chunk
+        );
         assert_eq!(got, want, "step {}", start + chunk);
     }
     String::from_utf8(want).unwrap()
@@ -244,6 +277,27 @@ fn tasks_switching_mid_run_leave_both_paths_in_the_same_state() {
 }
 
 #[test]
+fn disk_reads_mid_run_leave_both_paths_and_both_disks_in_the_same_state() {
+    let script = [
+        (40_000, "disk\n"),
+        (80_000, "read 1\n"),
+        (200_000, "cat 0\n"),
+        (260_000, "read 7\n"),
+        (380_000, "read 99\n"),
+        (440_000, "cat 3\n"),
+    ];
+    // The UART holds sixteen bytes until the host drains it after a chunk,
+    // so the long dumps need short chunks to finish in the step budget.
+    for chunk in [251, 499] {
+        let output = lockstep(&script, 520_000, chunk, Jit::new());
+        assert!(output.contains("sectors: 8"), "{output}");
+        assert!(output.contains("0000: 00 01 02 03"), "{output}");
+        assert!(output.contains("past the end"), "{output}");
+        assert!(output.contains("sector 3\n"), "{output}");
+    }
+}
+
+#[test]
 fn each_timer_interrupt_lands_on_the_same_step() {
     let handler = silicon::kernel::program().label("machine_trap").unwrap();
     let mut reference = boot_cpu();
@@ -266,7 +320,7 @@ fn each_timer_interrupt_lands_on_the_same_step() {
     }
 }
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 22] = [
     "help\n",
     "echo seeded\n",
     "uptime\n",
@@ -283,6 +337,10 @@ const COMMANDS: [&str; 18] = [
     "trace\n",
     "yield\n",
     "kill 1\n",
+    "disk\n",
+    "read 1\n",
+    "cat 0\n",
+    "read 99\n",
     "echp\u{8}o x\n",
     "nope\n",
 ];
@@ -345,6 +403,23 @@ fn spinning_tasks_run_native_on_the_jit() {
     let stats = jit.jit_stats().unwrap();
     assert!(stats.native_share() > 0.9, "{stats:?}");
     assert!(jit.switches() >= 10, "{}", jit.switches());
+}
+
+#[test]
+fn disk_reads_run_native_and_reach_the_device_through_exits() {
+    if !NATIVE {
+        return;
+    }
+    let mut jit = Machine::boot_jit();
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    let before = jit.jit_stats().unwrap().exits(Exit::Device);
+    jit.send("read 1\nread 2\ncat 0\n");
+    assert_eq!(jit.run(STEP_BUDGET), Stop::WaitingForInput);
+    let stats = jit.jit_stats().unwrap();
+    assert_eq!(jit.cpu().disk.as_ref().unwrap().read_count(), 3);
+    // Every UART and virtio register access leaves native code.
+    assert!(stats.exits(Exit::Device) - before > 3 * 15, "{stats:?}");
+    assert!(stats.native_share() > 0.8, "{stats:?}");
 }
 
 #[test]

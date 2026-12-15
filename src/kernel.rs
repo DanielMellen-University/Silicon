@@ -12,6 +12,10 @@
 //! their own stacks, and the machine trap handler switches between the live
 //! ones round robin on every timer tick or `yield`.
 //!
+//! The kernel also drives the virtio block disk ([`crate::virtio_blk`]) with
+//! its own polled driver. `read N` and `cat N` print a sector as a hex dump or
+//! as text; [`demo_disk`] is the image every [`Machine`] boots with.
+//!
 //! ```
 //! use silicon::kernel::{Machine, Stop};
 //!
@@ -38,6 +42,7 @@ use crate::{
     jit::{Jit, Stats},
     plic::{PLIC_BASE, PLIC_SIZE},
     uart,
+    virtio_blk::{self, SECTOR_SIZE, VirtioBlk, reg},
 };
 
 /// Address the kernel image loads and starts at.
@@ -150,6 +155,9 @@ const HELP: &str = "commands:
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
+  disk        set up the virtio disk and describe it
+  read N      read disk sector N and print it in hex
+  cat N       read disk sector N and print it as text
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
   kill N      stop task N
@@ -159,7 +167,7 @@ const HELP: &str = "commands:
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 19] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -170,6 +178,9 @@ const COMMANDS: [(&str, &str); 16] = [
     ("fault", "cmd_fault"),
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
+    ("disk", "cmd_disk"),
+    ("read", "cmd_read"),
+    ("cat", "cmd_cat"),
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
     ("kill", "cmd_kill"),
@@ -456,6 +467,210 @@ fn tasks(a: &mut Assembler) {
     a.ret();
 }
 
+/// The virtio block driver. `disk_init() -> a0` probes and sets up the
+/// device and returns 0, or a nonzero [`DiskError`] code.
+fn disk_driver(a: &mut Assembler) {
+    let base = virtio_blk::MMIO_BASE as i64;
+    // disk_open() -> a0: disk_init the first time, then just success.
+    a.label("disk_open");
+    push(a, &[RA]);
+    a.la(T0, "disk_ready");
+    a.ld(T1, 0, T0);
+    a.li(A0, DiskError::None as i64);
+    a.bnez(T1, "open_done");
+    a.call("disk_init");
+    a.bnez(A0, "open_done");
+    a.la(T0, "disk_ready");
+    a.li(T1, 1);
+    a.sd(T1, 0, T0);
+    a.label("open_done");
+    pop(a, &[RA]);
+    a.ret();
+
+    // disk_read(a0 = sector) -> a0: read one sector into the DMA page's
+    // buffer. Three descriptors chain a request header, the buffer the
+    // device writes and a status byte the device writes.
+    a.label("disk_read");
+    a.la(T3, "disk_dma");
+    a.sw(ZERO, DMA_HEADER, T3);
+    a.sw(ZERO, DMA_HEADER + 4, T3);
+    a.sd(A0, DMA_HEADER + 8, T3);
+    a.li(T1, DISK_PENDING);
+    a.sb(T1, DMA_STATUS, T3);
+    disk_descriptor(a, 0, DMA_HEADER, 16, virtio_blk::DESC_F_NEXT, 1);
+    disk_descriptor(
+        a,
+        1,
+        DMA_BUFFER,
+        SECTOR_SIZE as i64,
+        virtio_blk::DESC_F_NEXT | virtio_blk::DESC_F_WRITE,
+        2,
+    );
+    disk_descriptor(a, 2, DMA_STATUS, 1, virtio_blk::DESC_F_WRITE, 0);
+    // Publish head 0 in the next available slot, then bump the index.
+    a.la(T5, "disk_avail");
+    a.ld(T1, 0, T5);
+    a.andi(T2, T1, DISK_QUEUE as i64 - 1);
+    a.slli(T2, T2, 1);
+    a.add(T2, T3, T2);
+    a.sh(ZERO, DMA_AVAIL + 4, T2);
+    a.addi(T1, T1, 1);
+    a.sd(T1, 0, T5);
+    a.sh(T1, DMA_AVAIL + 2, T3);
+    a.li(T0, base);
+    a.sw(ZERO, reg::QUEUE_NOTIFY as i64, T0);
+    // The device runs the request before the notify store retires, but a
+    // real one would not, so poll the used ring with a bound.
+    a.slli(T1, T1, 48);
+    a.srli(T1, T1, 48);
+    a.li(T2, DISK_POLLS);
+    a.label("read_poll");
+    a.lhu(T4, DMA_USED + 2, T3);
+    a.beq(T4, T1, "read_done");
+    a.addi(T2, T2, -1);
+    a.bnez(T2, "read_poll");
+    a.li(A0, DiskError::Timeout as i64);
+    a.ret();
+    a.label("read_done");
+    a.lw(T4, reg::INTERRUPT_STATUS as i64, T0);
+    a.sw(T4, reg::INTERRUPT_ACK as i64, T0);
+    a.lbu(T4, DMA_STATUS, T3);
+    a.li(A0, DiskError::None as i64);
+    a.beqz(T4, "read_ok");
+    a.li(A0, DiskError::Io as i64);
+    a.label("read_ok");
+    a.ret();
+
+    a.label("disk_init");
+    a.li(T0, base);
+    a.li(T1, 0);
+    a.lw(T1, reg::MAGIC_VALUE as i64, T0);
+    a.li(T2, i64::from(virtio_blk::MAGIC_VALUE));
+    a.bne(T1, T2, "disk_absent");
+    a.lw(T1, reg::VERSION as i64, T0);
+    a.li(T2, i64::from(virtio_blk::VERSION));
+    a.bne(T1, T2, "disk_absent");
+    a.lw(T1, reg::DEVICE_ID as i64, T0);
+    a.li(T2, i64::from(virtio_blk::DEVICE_ID_BLOCK));
+    a.bne(T1, T2, "disk_absent");
+    // Reset, then announce the driver: ACKNOWLEDGE, then DRIVER.
+    a.sw(ZERO, reg::STATUS as i64, T0);
+    a.li(T1, i64::from(virtio_blk::status::ACKNOWLEDGE));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.li(
+        T1,
+        i64::from(virtio_blk::status::ACKNOWLEDGE | virtio_blk::status::DRIVER),
+    );
+    a.sw(T1, reg::STATUS as i64, T0);
+    // Accept the features the driver uses out of what the device offers.
+    a.sw(ZERO, reg::DEVICE_FEATURES_SEL as i64, T0);
+    a.lw(T1, reg::DEVICE_FEATURES as i64, T0);
+    a.andi(T1, T1, DISK_FEATURES as i64);
+    a.la(T2, "disk_features");
+    a.sd(T1, 0, T2);
+    a.sw(ZERO, reg::DRIVER_FEATURES_SEL as i64, T0);
+    a.sw(T1, reg::DRIVER_FEATURES as i64, T0);
+    a.li(T1, 1);
+    a.sw(T1, reg::DRIVER_FEATURES_SEL as i64, T0);
+    a.sw(ZERO, reg::DRIVER_FEATURES as i64, T0);
+    // The device keeps FEATURES_OK only if it accepts the subset.
+    a.li(T1, i64::from(DISK_STATUS_FEATURES));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.lw(T1, reg::STATUS as i64, T0);
+    a.andi(T1, T1, i64::from(virtio_blk::status::FEATURES_OK));
+    a.beqz(T1, "disk_rejected");
+    // One queue in the DMA page. Fresh rings start at index 0 on both
+    // sides, since the device restarts its own at QUEUE_READY.
+    a.sw(ZERO, reg::QUEUE_SEL as i64, T0);
+    a.lw(T1, reg::QUEUE_NUM_MAX as i64, T0);
+    a.li(T2, DISK_QUEUE as i64);
+    a.bltu(T1, T2, "disk_rejected");
+    a.sw(T2, reg::QUEUE_NUM as i64, T0);
+    a.la(T3, "disk_dma");
+    a.sw(ZERO, DMA_AVAIL, T3);
+    a.sw(ZERO, DMA_USED, T3);
+    a.la(T4, "disk_avail");
+    a.sd(ZERO, 0, T4);
+    for (low, high, offset) in [
+        (reg::QUEUE_DESC_LOW, reg::QUEUE_DESC_HIGH, DMA_DESC),
+        (reg::QUEUE_AVAIL_LOW, reg::QUEUE_AVAIL_HIGH, DMA_AVAIL),
+        (reg::QUEUE_USED_LOW, reg::QUEUE_USED_HIGH, DMA_USED),
+    ] {
+        a.addi(T4, T3, offset);
+        a.sw(T4, low as i64, T0);
+        a.sw(ZERO, high as i64, T0);
+    }
+    a.li(T1, 1);
+    a.sw(T1, reg::QUEUE_READY as i64, T0);
+    a.li(
+        T1,
+        i64::from(virtio_blk::status::DRIVER_OK | DISK_STATUS_FEATURES),
+    );
+    a.sw(T1, reg::STATUS as i64, T0);
+    // The capacity in sectors is the first 64-bit word of config space.
+    a.lwu(T1, reg::CONFIG as i64, T0);
+    a.lwu(T2, reg::CONFIG as i64 + 4, T0);
+    a.slli(T2, T2, 32);
+    a.or(T1, T1, T2);
+    a.la(T2, "disk_sectors");
+    a.sd(T1, 0, T2);
+    a.li(A0, DiskError::None as i64);
+    a.ret();
+    a.label("disk_absent");
+    a.li(A0, DiskError::NoDevice as i64);
+    a.ret();
+    a.label("disk_rejected");
+    a.li(T1, i64::from(virtio_blk::status::FAILED));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.li(A0, DiskError::Rejected as i64);
+    a.ret();
+}
+
+/// Entries in the disk's virtqueue.
+const DISK_QUEUE: u64 = 8;
+/// Where the driver's DMA page keeps the queue: the descriptor table, the
+/// available ring and the used ring.
+const DMA_DESC: i64 = 0;
+const DMA_AVAIL: i64 = 128;
+const DMA_USED: i64 = 256;
+
+/// The request header, the status byte and the sector buffer.
+const DMA_HEADER: i64 = 512;
+const DMA_STATUS: i64 = 528;
+const DMA_BUFFER: i64 = 1024;
+/// What the status byte holds until the device overwrites it.
+const DISK_PENDING: i64 = 0xff;
+/// Polls of the used ring before a transfer counts as lost.
+const DISK_POLLS: i64 = 10_000;
+
+/// Fill descriptor `index` of the DMA page's table (base in `T3`) with a
+/// buffer at `offset` into the page. Clobbers `T4`.
+fn disk_descriptor(a: &mut Assembler, index: i64, offset: i64, len: i64, flags: u16, next: u16) {
+    let entry = DMA_DESC + index * 16;
+    a.addi(T4, T3, offset);
+    a.sd(T4, entry, T3);
+    a.li(T4, len);
+    a.sw(T4, entry + 8, T3);
+    a.li(T4, i64::from(flags) | i64::from(next) << 16);
+    a.sw(T4, entry + 12, T3);
+}
+
+/// Feature bits the driver uses: the device's block size.
+const DISK_FEATURES: u64 = virtio_blk::FEATURE_BLK_SIZE;
+/// Status once the driver has acknowledged itself and asked for FEATURES_OK.
+const DISK_STATUS_FEATURES: u8 =
+    virtio_blk::status::ACKNOWLEDGE | virtio_blk::status::DRIVER | virtio_blk::status::FEATURES_OK;
+
+/// Why `disk_init` or a transfer failed, as the driver's return codes.
+#[derive(Clone, Copy)]
+enum DiskError {
+    None = 0,
+    NoDevice = 1,
+    Rejected = 2,
+    Io = 3,
+    Timeout = 4,
+}
+
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
 fn uart_driver(a: &mut Assembler) {
     let reg = |offset: u64| offset as i64;
@@ -559,6 +774,24 @@ fn numbers(a: &mut Assembler) {
     a.j("hex_digit");
     a.label("hex_done");
     pop(a, &[RA, S0, S1, S2]);
+    a.ret();
+
+    // put_byte(a0) prints the low byte as exactly two hex digits.
+    a.label("put_byte");
+    push(a, &[RA, S0]);
+    a.mv(S0, A0);
+    a.srli(T0, S0, 4);
+    a.andi(T0, T0, 15);
+    a.la(T1, "hex_digits");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("putc");
+    a.andi(T0, S0, 15);
+    a.la(T1, "hex_digits");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("putc");
+    pop(a, &[RA, S0]);
     a.ret();
 
     // Digits are built backwards in a 20-byte buffer above the saved
@@ -1137,6 +1370,194 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // disk: bring up the virtio block device and describe it.
+    a.label("cmd_disk");
+    push(a, &[RA, S0]);
+    a.call("disk_open");
+    a.mv(S0, A0);
+    a.bnez(A0, "disk_none");
+    a.la_str(A0, "disk: virtio block device\nfeatures: ");
+    a.call("puts");
+    a.la(T0, "disk_features");
+    a.ld(A0, 0, T0);
+    a.call("put_hex");
+    a.la_str(A0, "\nsectors: ");
+    a.call("puts");
+    a.la(T0, "disk_sectors");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.la_str(A0, "\n");
+    a.j("disk_say");
+    a.label("disk_none");
+    a.la_str(A0, "disk: no virtio block device\n");
+    a.li(T0, DiskError::Rejected as i64);
+    a.bne(S0, T0, "disk_say");
+    a.la_str(A0, "disk: the device rejected the features\n");
+    a.label("disk_say");
+    a.call("puts");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    // dump_sector: print the sector buffer, sixteen bytes a line, each
+    // line starting with its offset.
+    a.label("dump_sector");
+    push(a, &[RA, S0, S1]);
+    a.li(S0, 0);
+    a.label("dump_line");
+    a.li(T0, SECTOR_SIZE as i64);
+    a.bgeu(S0, T0, "dump_done");
+    a.srli(A0, S0, 8);
+    a.call("put_byte");
+    a.mv(A0, S0);
+    a.call("put_byte");
+    a.la_str(A0, ":");
+    a.call("puts");
+    a.li(S1, 0);
+    a.label("dump_byte");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.la(T0, "disk_dma");
+    a.add(T0, T0, S0);
+    a.add(T0, T0, S1);
+    a.lbu(A0, DMA_BUFFER, T0);
+    a.call("put_byte");
+    a.addi(S1, S1, 1);
+    a.li(T0, 16);
+    a.bltu(S1, T0, "dump_byte");
+    // The same sixteen bytes as text, with a dot for anything unprintable.
+    a.la_str(A0, " |");
+    a.call("puts");
+    a.li(S1, 0);
+    a.label("dump_text");
+    a.la(T0, "disk_dma");
+    a.add(T0, T0, S0);
+    a.add(T0, T0, S1);
+    a.lbu(A0, DMA_BUFFER, T0);
+    a.li(T1, i64::from(b' '));
+    a.bltu(A0, T1, "dump_dot");
+    a.li(T1, 127);
+    a.bltu(A0, T1, "dump_char");
+    a.label("dump_dot");
+    a.li(A0, i64::from(b'.'));
+    a.label("dump_char");
+    a.call("putc");
+    a.addi(S1, S1, 1);
+    a.li(T0, 16);
+    a.bltu(S1, T0, "dump_text");
+    a.la_str(A0, "|\n");
+    a.call("puts");
+    a.addi(S0, S0, 16);
+    a.j("dump_line");
+    a.label("dump_done");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
+    // fetch_sector(a0 = argument text, a1 = usage message) -> a0 = 0 and
+    // a1 = sector, or a0 != 0 after printing why not: no number, past the
+    // end, or a failed transfer. The sector is in the DMA buffer on success.
+    a.label("fetch_sector");
+    push(a, &[RA, S0, S1, S2]);
+    a.mv(S2, A1);
+    a.mv(S1, A0);
+    a.call("parse_dec");
+    a.mv(S0, A0);
+    a.beq(A1, S1, "fetch_usage");
+    a.lbu(T0, 0, A1);
+    a.beqz(T0, "fetch_number");
+    a.li(T1, i64::from(b' '));
+    a.bne(T0, T1, "fetch_usage");
+    a.label("fetch_number");
+    a.call("disk_open");
+    a.bnez(A0, "fetch_failed");
+    a.la(T0, "disk_sectors");
+    a.ld(T1, 0, T0);
+    a.bgeu(S0, T1, "fetch_range");
+    a.mv(A0, S0);
+    a.call("disk_read");
+    a.bnez(A0, "fetch_failed");
+    a.mv(A1, S0);
+    a.j("fetch_end");
+    a.label("fetch_failed");
+    a.la_str(A0, "read failed\n");
+    a.call("puts");
+    a.j("fetch_bad");
+    a.label("fetch_usage");
+    a.mv(A0, S2);
+    a.call("puts");
+    a.j("fetch_bad");
+    a.label("fetch_range");
+    a.la_str(A0, "read: sector ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " is past the end, the disk has ");
+    a.call("puts");
+    a.la(T0, "disk_sectors");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.la_str(A0, " sectors\n");
+    a.call("puts");
+    a.label("fetch_bad");
+    a.li(A0, 1);
+    a.label("fetch_end");
+    pop(a, &[RA, S0, S1, S2]);
+    a.ret();
+
+    // read N: read sector N and print it.
+    a.label("cmd_read");
+    push(a, &[RA, S0]);
+    a.la_str(A1, "usage: read N\n");
+    a.call("fetch_sector");
+    a.bnez(A0, "read_end");
+    a.mv(S0, A1);
+    a.la_str(A0, "sector ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, ":\n");
+    a.call("puts");
+    a.call("dump_sector");
+    a.label("read_end");
+    pop(a, &[RA, S0]);
+    a.ret();
+
+    // cat N: print sector N as text up to its first zero byte.
+    a.label("cmd_cat");
+    push(a, &[RA, S0, S1]);
+    a.la_str(A1, "usage: cat N\n");
+    a.call("fetch_sector");
+    a.bnez(A0, "cat_end");
+    a.li(S0, 0);
+    a.li(S1, i64::from(b'\n'));
+    a.label("cat_next");
+    a.li(T0, SECTOR_SIZE as i64);
+    a.bgeu(S0, T0, "cat_done");
+    a.la(T0, "disk_dma");
+    a.add(T0, T0, S0);
+    a.lbu(A0, DMA_BUFFER, T0);
+    a.beqz(A0, "cat_done");
+    a.li(T1, i64::from(b'\n'));
+    a.beq(A0, T1, "cat_put");
+    a.li(T1, i64::from(b' '));
+    a.bltu(A0, T1, "cat_dot");
+    a.li(T1, 127);
+    a.bltu(A0, T1, "cat_put");
+    a.label("cat_dot");
+    a.li(A0, i64::from(b'.'));
+    a.label("cat_put");
+    a.mv(S1, A0);
+    a.call("putc");
+    a.addi(S0, S0, 1);
+    a.j("cat_next");
+    a.label("cat_done");
+    a.li(T0, i64::from(b'\n'));
+    a.beq(S1, T0, "cat_end");
+    a.mv(A0, T0);
+    a.call("putc");
+    a.label("cat_end");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
     // tasks: one line per live task.
     a.label("cmd_tasks");
     push(a, &[RA, S0]);
@@ -1352,6 +1773,11 @@ fn data(a: &mut Assembler) {
     a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
+    a.bss("disk_dma", PAGE_SIZE, PAGE_SIZE);
+    a.bss("disk_ready", 8, 8);
+    a.bss("disk_sectors", 8, 8);
+    a.bss("disk_avail", 8, 8);
+    a.bss("disk_features", 8, 8);
     a.bss("task_live", MAX_TASKS * 8, 8);
     a.bss("task_sp", MAX_TASKS * 8, 8);
     a.bss("task_kind", MAX_TASKS * 8, 8);
@@ -1371,6 +1797,7 @@ pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
     tasks(&mut a);
+    disk_driver(&mut a);
     uart_driver(&mut a);
     parse_dec(&mut a);
     numbers(&mut a);
@@ -1392,7 +1819,38 @@ pub fn image() -> Vec<u8> {
 /// ready to step. [`Machine`] wraps one; [`crate::difftest`] takes them
 /// directly.
 pub fn boot_cpu() -> Cpu {
-    Cpu::from_elf(&image(), RAM_SIZE).expect("the kernel image loads")
+    boot_cpu_with_disk(demo_disk())
+}
+
+/// Like [`boot_cpu`], with `disk` on the virtio bus.
+pub fn boot_cpu_with_disk(disk: VirtioBlk) -> Cpu {
+    Cpu::from_elf(&image(), RAM_SIZE)
+        .expect("the kernel image loads")
+        .with_disk(disk)
+}
+
+/// Sectors on the demo disk.
+pub const DEMO_SECTORS: usize = 8;
+
+/// The text in sector 0 of the demo disk.
+pub const DEMO_GREETING: &str =
+    "Silicon demo disk\nThis sector was read by the kernel's virtio block driver.\n";
+
+/// The disk every [`Machine`] starts with: sector 0 is a short text, sector 1
+/// counts bytes 0 to 255 twice, and every later sector starts with its own
+/// number as text.
+pub fn demo_disk() -> VirtioBlk {
+    let mut image = vec![0; DEMO_SECTORS * SECTOR_SIZE];
+    image[..DEMO_GREETING.len()].copy_from_slice(DEMO_GREETING.as_bytes());
+    for (index, byte) in image[SECTOR_SIZE..2 * SECTOR_SIZE].iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    for sector in 2..DEMO_SECTORS {
+        let text = format!("sector {sector}\n");
+        let start = sector * SECTOR_SIZE;
+        image[start..start + text.len()].copy_from_slice(text.as_bytes());
+    }
+    VirtioBlk::from_image(image)
 }
 
 /// Why [`Machine::run`] returned.
@@ -1426,8 +1884,36 @@ impl Default for Machine {
 impl Machine {
     /// Load the kernel ELF image and stop at its entry point.
     pub fn boot() -> Self {
+        Self::boot_with_disk(demo_disk())
+    }
+
+    /// Like [`Machine::boot`], with `disk` instead of the demo disk.
+    ///
+    /// ```
+    /// use silicon::kernel::{Machine, Stop};
+    /// use silicon::virtio_blk::VirtioBlk;
+    ///
+    /// let mut image = vec![0; 1024];
+    /// image[..5].copy_from_slice(b"hello");
+    /// let mut machine = Machine::boot_with_disk(VirtioBlk::from_image(image));
+    /// assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
+    /// machine.take_output();
+    /// machine.send("cat 0\n");
+    /// assert_eq!(machine.run(1_000_000), Stop::WaitingForInput);
+    /// assert_eq!(machine.take_output(), "cat 0\nhello\n> ");
+    /// ```
+    pub fn boot_with_disk(disk: VirtioBlk) -> Self {
+        Self::with_cpu(boot_cpu_with_disk(disk))
+    }
+
+    /// Like [`Machine::boot`], but with nothing on the virtio bus.
+    pub fn boot_without_disk() -> Self {
+        Self::with_cpu(Cpu::from_elf(&image(), RAM_SIZE).expect("the kernel image loads"))
+    }
+
+    fn with_cpu(cpu: Cpu) -> Self {
         Self {
-            cpu: boot_cpu(),
+            cpu,
             program: program(),
             input: VecDeque::new(),
             output: Vec::new(),
@@ -1447,9 +1933,14 @@ impl Machine {
     /// assert!(machine.uses_jit());
     /// ```
     pub fn boot_jit() -> Self {
+        Self::boot_jit_with_disk(demo_disk())
+    }
+
+    /// [`Machine::boot_jit`] with `disk` instead of the demo disk.
+    pub fn boot_jit_with_disk(disk: VirtioBlk) -> Self {
         Self {
             jit: Some(Jit::new()),
-            ..Self::boot()
+            ..Self::boot_with_disk(disk)
         }
     }
 
@@ -1484,6 +1975,16 @@ impl Machine {
         let address = self.program.label(name).unwrap() + index * 8;
         let bytes = self.cpu.memory.read(address, 8).unwrap();
         u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// Requests the kernel's disk driver has queued since it set the device up.
+    pub fn disk_requests(&self) -> u64 {
+        self.word("disk_avail", 0)
+    }
+
+    /// Whether the kernel's disk driver has finished setting the device up.
+    pub fn disk_ready(&self) -> bool {
+        self.word("disk_ready", 0) != 0
     }
 
     /// The task slot the kernel is running right now.
@@ -1678,6 +2179,53 @@ mod tests {
             );
             assert_eq!(sp % 16, 0, "task {id}");
         }
+    }
+
+    #[test]
+    fn the_disk_dma_page_is_page_aligned_inside_bss() {
+        let program = program();
+        let label = |name: &str| program.label(name).unwrap();
+        assert_eq!(label("disk_dma") % PAGE_SIZE, 0);
+        assert!(label("disk_dma") >= label("bss_start"));
+        assert!(label("disk_dma") + PAGE_SIZE <= label("bss_end"));
+        for word in ["disk_ready", "disk_sectors", "disk_avail"] {
+            assert_eq!(label(word) % 8, 0, "{word}");
+        }
+        assert!(program.end() <= RAM_SIZE as u64);
+    }
+
+    #[test]
+    fn the_queue_regions_fit_the_dma_page_with_the_alignment_virtio_needs() {
+        assert!(DMA_DESC + 16 * DISK_QUEUE as i64 <= DMA_AVAIL);
+        // Available ring: flags, idx, ring, used_event.
+        assert!(DMA_AVAIL + 6 + 2 * DISK_QUEUE as i64 <= DMA_USED);
+        // Used ring: flags, idx, ring of (id, len), avail_event.
+        assert!(DMA_USED + 6 + 8 * DISK_QUEUE as i64 <= PAGE_SIZE as i64);
+        assert_eq!((DMA_DESC % 16, DMA_AVAIL % 2, DMA_USED % 4), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_demo_disk_holds_the_greeting_a_byte_ramp_and_numbered_sectors() {
+        let disk = demo_disk();
+        assert_eq!(disk.capacity_sectors(), DEMO_SECTORS as u64);
+        let mut sector = [0; SECTOR_SIZE];
+        disk.read_sectors(0, &mut sector).unwrap();
+        assert!(sector.starts_with(DEMO_GREETING.as_bytes()));
+        assert!(sector[DEMO_GREETING.len()..].iter().all(|&b| b == 0));
+        disk.read_sectors(1, &mut sector).unwrap();
+        assert!(sector.iter().enumerate().all(|(i, &b)| b == i as u8));
+        disk.read_sectors(5, &mut sector).unwrap();
+        assert!(sector.starts_with(b"sector 5\n"));
+    }
+
+    #[test]
+    fn every_machine_boots_with_the_demo_disk_on_the_bus() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        let disk = machine.cpu().disk.as_ref().unwrap();
+        assert_eq!(disk.image(), demo_disk().image());
+        assert_eq!(disk.read_count(), 0);
+        assert!(boot_cpu().disk.is_some());
     }
 
     #[test]

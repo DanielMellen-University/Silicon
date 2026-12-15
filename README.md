@@ -2,18 +2,93 @@
 
 **Status: in development.**
 
-Silicon is a program written in Rust that pretends to be a 64-bit RISC-V computer, with a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. The goal is to boot a small operating system kernel written for it from scratch, first under a reference interpreter and later under a JIT that turns RISC-V code into x86-64 machine code.
+Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. It runs guest code two ways, on a reference interpreter and on a JIT that turns RISC-V code into x86-64 machine code, and checks that the two agree. It also boots a small kernel written for this machine, with a shell, tasks and a disk driver.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [docs/demo.md](docs/demo.md) has the steps for recording a demo.
+- [LICENSE](LICENSE) is the MIT license.
+
+## Contents
+
+- [Try it](#try-it)
+- [Features](#features)
+- [Build and test](#build-and-test)
+- [Upstream RV64 tests](#upstream-rv64-tests)
+- [Tiny kernel](#tiny-kernel)
+- [Architecture](#architecture)
+- [Benchmarks](#benchmarks)
+- [Known limits](#known-limits)
+
+## Try it
+
+```sh
+cargo run --release --example kernel        # boot the kernel, type commands, Ctrl-D leaves
+printf 'disk\ncat 0\nhalt\n' | cargo run --release --example kernel
+cargo run --release --example kernel -- --jit
+```
+
+The shell answers `help`, and the [command table](#tiny-kernel) lists the
+rest, including `spawn`, `tasks`, `disk`, `read` and `cat`.
+
+## Features
+
+- RV64IM interpreter with `FENCE.I`, static ELF loading and traps reported to the caller or delivered to guest handlers.
+- Machine and supervisor privilege modes, control registers, trap delegation and Sv39 paging with 4 KiB, 2 MiB and 1 GiB pages.
+- Devices on the QEMU `virt` layout: CLINT timer, PLIC, 16550 UART and a virtio block disk.
+- Baseline JIT to x86-64 on Linux with a block cache, checked against the interpreter by differential testing on random programs and the upstream riscv-tests.
+- A kernel written in RISC-V assembly with the in-repo assembler: Sv39, traps, timer ticks, a shell, cooperative and timer-driven tasks, and a virtio disk driver.
+- No dependencies outside the Rust standard library.
 
 ## Build and test
 
+You need Rust stable (edition 2024) and Git. Nothing else is needed for the
+normal tests; the upstream RISC-V tests need a few more tools, see
+[below](#upstream-rv64-tests).
+
 ```sh
+git clone https://github.com/DanielMellen-University/Silicon.git
+cd Silicon
 cargo build
 cargo test
 ```
+
+`cargo test` builds the library, the examples and the integration tests and
+runs them. It covers the interpreter, devices, paging, the JIT, differential
+testing and the kernel console, tasks, disk and JIT boot.
+
+## Architecture
+
+```text
+            +------------------------------+
+ host  ---> | kernel::Machine              |  UART queues in and out
+            +------------------------------+
+              |                        |
+   +-------------------+     +---------------------+
+   | cpu::Cpu          |     | jit::Jit            |
+   | interpreter       |     | RV64 blocks to      |
+   | step_hart         |     | x86-64, block cache |
+   +-------------------+     +---------------------+
+              |                        |
+   +-----------------------------------------------+
+   | guest RAM, Sv39 page tables                   |
+   | CLINT, PLIC, UART, virtio block disk          |
+   +-----------------------------------------------+
+              |
+   +-----------------------------------------------+
+   | kernel image from src/kernel.rs (assembler)   |
+   +-----------------------------------------------+
+```
+
+- `src/cpu.rs` is the interpreter and the machine state. `src/memory.rs`,
+  `src/elf.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs` and
+  `src/virtio_blk.rs` are RAM, the loader and the devices.
+- `src/jit/` translates blocks, encodes x86-64 and runs the code from
+  memory mapped with `mmap`.
+- `src/difftest.rs` runs one guest on both paths and compares state.
+- `src/asm.rs` is the assembler, and `src/kernel.rs` builds the kernel
+  image and the host runner that boots it.
 
 ## Reference interpreter
 
@@ -241,6 +316,7 @@ runs the same task scripts on both paths and compares state after every
 chunk of steps.
 
 On a terminal, keys go straight to the kernel and Ctrl-D leaves.
+[docs/demo.md](docs/demo.md) walks through a recorded demo.
 `kernel::Machine` does the same from Rust: `send` types bytes, `run`
 steps until the kernel waits for input or halts, and `take_output` returns
 what it printed. `tests/kernel_console.rs` drives the console this way.
@@ -309,23 +385,41 @@ store code as native x86-64.
 Other targets build fine and interpret every step. `tests/jit.rs` runs
 a paged guest, a sieve and the kernel boot on both paths and compares state
 after every chunk. [Differential testing](#differential-testing) below
-covers random programs and the upstream tests. To time the two paths:
+covers random programs and the upstream tests.
+
+## Benchmarks
+
+`examples/jit-bench.rs` times the interpreter against the JIT with
+`std::time::Instant`. It takes the median of several runs of each path and
+checks that both end in the same state.
 
 ```sh
-cargo run --release --example jit-bench
+cargo run --release --example jit-bench              # 2,000,000 hash iterations, 5 repeats
+cargo run --release --example jit-bench -- 2000000 9  # ITERATIONS REPEATS
+cargo run --release --example jit-bench -- --help
 ```
 
-On the build box (x86-64 Linux):
+The workloads are a hash loop of integer and multiply instructions, a
+64 KiB sieve of Eratosthenes that is heavy on loads and stores, the kernel
+boot for 4 million steps, and a kernel console session that types
+`help`, `disk`, `cat 0`, `read 1`, starts two tasks, sleeps and lists them.
 
-| Workload | Interpreter | JIT | Speedup | Native steps |
-| --- | --- | --- | --- | --- |
-| Hash loop, 22M steps | 25 to 27 MIPS | about 1,300 MIPS | about 50x | 100% |
-| 64 KiB sieve, 14.5M steps | 27 to 28 MIPS | 460 to 490 MIPS | about 17x | 100% |
-| Kernel boot, 4M steps | 19 to 22 MIPS | 21 MIPS | about 1x | 67% |
+Measured on an Intel Xeon processor with 8 logical CPUs, Debian 13,
+x86-64 Linux, release build, median of 5 runs:
+
+| Workload | Steps | Interpreter | JIT | Speedup | Native steps |
+| --- | --- | --- | --- | --- | --- |
+| hash loop | 22000004 | 20.7 MIPS | 919.6 MIPS | 44.4x | 100% |
+| sieve | 14523843 | 21.3 MIPS | 355.0 MIPS | 16.6x | 100% |
+| kernel boot | 4000000 | 18.6 MIPS | 18.2 MIPS | 1.0x | 68% |
+| kernel console session | 122471 | 17.8 MIPS | 14.7 MIPS | 0.8x | - |
 
 Every cache lookup in these runs hits except the first one for each
 block. The kernel spends most of its time polling the UART, and each of
-those device loads runs on the interpreter.
+those device loads runs on the interpreter, which is why the kernel
+workloads gain nothing. The console session is short and the JIT pays for
+handing control back to the host at each key, so it comes out a little
+slower there. Results vary between runs and machines.
 
 ## Differential testing
 
@@ -374,9 +468,25 @@ git -C "$upstream" checkout --detach FETCH_HEAD
 tests/riscv/run.sh "$upstream"
 ```
 
+The script builds each test with the cross assembler and linker, runs it on
+both paths and prints `Passed: 68; failed: 0` when all pass.
+
 Set `RISCV_PREFIX` if the cross assembler and linker use a different
 prefix, and `HOST_CC` to choose a different preprocessor. No RISC-V host,
 kernel or C library is needed.
+
+## Known limits
+
+- RV64IM only: no compressed, floating point, atomic or vector instructions.
+- Only machine and supervisor modes are used by the kernel; user mode exists
+  but has no user programs. There is no physical memory protection.
+- Sv39 has no TLB, and ASIDs are stored but ignored.
+- The JIT runs on x86-64 Linux only. Other targets build and interpret.
+- The kernel is single hart. Tasks run in supervisor mode, cannot block and
+  are limited to four slots including the console.
+- The disk driver only reads, polls instead of using interrupts, and has no
+  file system.
+- The UART is polled, and its receive buffer holds 16 bytes.
 
 ## License
 

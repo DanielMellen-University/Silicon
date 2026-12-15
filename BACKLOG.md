@@ -18,4 +18,4 @@ Items are ranked from highest priority. Agents claim the lowest-numbered open it
 14. **Kernel on the JIT (done).** Boots the kernel through the JIT. Done when the boot message and timer ticks match the interpreter run.
 15. **Kernel tasks or shell (done, #14).** A minimal shell or switching between two tasks. Done when the kernel responds to a command or switches tasks.
 16. **Kernel disk driver (done, #15).** Reads the virtio disk from the kernel. Done when the kernel reads a file or sector from disk and prints it.
-17. **Docs, benchmarks and demo.** README, interpreter against JIT speed, demo recording steps. Done when a new reader can run the tests and boot the kernel from the README.
+17. **Docs, benchmarks and demo (done, #16).** README, interpreter against JIT speed, demo recording steps. Done when a new reader can run the tests and boot the kernel from the README.

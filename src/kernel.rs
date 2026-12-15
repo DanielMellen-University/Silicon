@@ -38,7 +38,7 @@ use crate::{
     jit::{Jit, Stats},
     plic::{PLIC_BASE, PLIC_SIZE},
     uart,
-    virtio_blk::{SECTOR_SIZE, VirtioBlk},
+    virtio_blk::{self, SECTOR_SIZE, VirtioBlk, reg},
 };
 
 /// Address the kernel image loads and starts at.
@@ -151,6 +151,7 @@ const HELP: &str = "commands:
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
+  disk        probe the virtio disk
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin or yield
   kill N      stop task N
@@ -160,7 +161,7 @@ const HELP: &str = "commands:
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 17] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -171,6 +172,7 @@ const COMMANDS: [(&str, &str); 16] = [
     ("fault", "cmd_fault"),
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
+    ("disk", "cmd_disk"),
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
     ("kill", "cmd_kill"),
@@ -455,6 +457,36 @@ fn tasks(a: &mut Assembler) {
     a.li(T1, 1);
     a.sw(T1, 0, T0);
     a.ret();
+}
+
+/// The virtio block driver. `disk_init() -> a0` probes and sets up the
+/// device and returns 0, or a nonzero [`DiskError`] code.
+fn disk_driver(a: &mut Assembler) {
+    let base = virtio_blk::MMIO_BASE as i64;
+    a.label("disk_init");
+    a.li(T0, base);
+    a.li(T1, 0);
+    a.lw(T1, reg::MAGIC_VALUE as i64, T0);
+    a.li(T2, i64::from(virtio_blk::MAGIC_VALUE));
+    a.bne(T1, T2, "disk_absent");
+    a.lw(T1, reg::VERSION as i64, T0);
+    a.li(T2, i64::from(virtio_blk::VERSION));
+    a.bne(T1, T2, "disk_absent");
+    a.lw(T1, reg::DEVICE_ID as i64, T0);
+    a.li(T2, i64::from(virtio_blk::DEVICE_ID_BLOCK));
+    a.bne(T1, T2, "disk_absent");
+    a.li(A0, DiskError::None as i64);
+    a.ret();
+    a.label("disk_absent");
+    a.li(A0, DiskError::NoDevice as i64);
+    a.ret();
+}
+
+/// Why `disk_init` or a transfer failed, as the driver's return codes.
+#[derive(Clone, Copy)]
+enum DiskError {
+    None = 0,
+    NoDevice = 1,
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -1138,6 +1170,20 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // disk: bring up the virtio block device and describe it.
+    a.label("cmd_disk");
+    push(a, &[RA]);
+    a.call("disk_init");
+    a.bnez(A0, "disk_none");
+    a.la_str(A0, "disk: virtio block device\n");
+    a.j("disk_say");
+    a.label("disk_none");
+    a.la_str(A0, "disk: no virtio block device\n");
+    a.label("disk_say");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
+
     // tasks: one line per live task.
     a.label("cmd_tasks");
     push(a, &[RA, S0]);
@@ -1376,6 +1422,7 @@ pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
     tasks(&mut a);
+    disk_driver(&mut a);
     uart_driver(&mut a);
     parse_dec(&mut a);
     numbers(&mut a);
@@ -1467,8 +1514,17 @@ impl Machine {
 
     /// Like [`Machine::boot`], with `disk` instead of the demo disk.
     pub fn boot_with_disk(disk: VirtioBlk) -> Self {
+        Self::with_cpu(boot_cpu_with_disk(disk))
+    }
+
+    /// Like [`Machine::boot`], but with nothing on the virtio bus.
+    pub fn boot_without_disk() -> Self {
+        Self::with_cpu(Cpu::from_elf(&image(), RAM_SIZE).expect("the kernel image loads"))
+    }
+
+    fn with_cpu(cpu: Cpu) -> Self {
         Self {
-            cpu: boot_cpu_with_disk(disk),
+            cpu,
             program: program(),
             input: VecDeque::new(),
             output: Vec::new(),
@@ -1488,9 +1544,14 @@ impl Machine {
     /// assert!(machine.uses_jit());
     /// ```
     pub fn boot_jit() -> Self {
+        Self::boot_jit_with_disk(demo_disk())
+    }
+
+    /// [`Machine::boot_jit`] with `disk` instead of the demo disk.
+    pub fn boot_jit_with_disk(disk: VirtioBlk) -> Self {
         Self {
             jit: Some(Jit::new()),
-            ..Self::boot()
+            ..Self::boot_with_disk(disk)
         }
     }
 

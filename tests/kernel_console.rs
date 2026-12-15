@@ -58,6 +58,7 @@ fn help_lists_every_command() {
         "fault",
         "vm",
         "protect",
+        "disk",
         "tasks",
         "spawn KIND",
         "yield",

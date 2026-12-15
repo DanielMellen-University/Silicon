@@ -260,6 +260,21 @@ fn read_refuses_sectors_past_the_end_without_asking_the_device() {
 }
 
 #[test]
+fn read_and_cat_fail_cleanly_with_no_device() {
+    let mut machine = Machine::boot_without_disk();
+    assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+    machine.take_output();
+    for command in ["read 0", "cat 0"] {
+        let output = type_in(&mut machine, &format!("{command}\n"));
+        assert!(output.contains("trap: load access fault"), "{output}");
+        assert!(output.ends_with("read failed\n> "), "{output}");
+    }
+    assert!(!machine.disk_ready());
+    assert_eq!(machine.disk_requests(), 0);
+    assert_eq!(type_in(&mut machine, "echo ok\n"), "echo ok\nok\n> ");
+}
+
+#[test]
 fn disk_reports_a_bus_with_no_device() {
     let mut machine = Machine::boot_without_disk();
     assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);

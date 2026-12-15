@@ -138,6 +138,37 @@ fn tasks_prints_the_counter_the_task_publishes() {
     );
 }
 
+/// The task ids a `trace` command printed.
+fn trace(machine: &mut Machine) -> Vec<u64> {
+    let output = type_in(machine, "trace\n");
+    let ids = output
+        .strip_prefix("trace\ntrace:")
+        .and_then(|rest| rest.strip_suffix("\n> "))
+        .unwrap_or_else(|| panic!("{output:?}"));
+    ids.split_whitespace()
+        .map(|id| id.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn trace_is_empty_until_the_first_switch() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "trace\n"), "trace\ntrace:\n> ");
+    assert_eq!(machine.switches(), 0);
+}
+
+#[test]
+fn trace_shows_round_robin_order_over_the_live_tasks() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\nspawn\nsleep 12\n");
+    let ids = trace(&mut machine);
+    assert!(ids.len() >= 6, "{ids:?}");
+    assert_eq!(ids.last(), Some(&0), "the console is printing: {ids:?}");
+    for pair in ids.windows(2) {
+        assert_eq!(pair[1], (pair[0] + 1) % 3, "{ids:?}");
+    }
+}
+
 #[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();

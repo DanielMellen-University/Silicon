@@ -61,6 +61,7 @@ fn help_lists_every_command() {
         "tasks",
         "spawn KIND",
         "yield",
+        "trace",
         "halt",
     ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");

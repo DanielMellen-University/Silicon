@@ -47,6 +47,10 @@ const STACK_SIZE: u64 = 0x1000;
 /// Task slots, the console task included. Slot 0 is the console and runs
 /// on the boot stack; every other slot gets a stack of its own.
 pub const MAX_TASKS: u64 = 4;
+/// Task ids of the most recent switches, kept in a ring.
+const TRACE_SIZE: u64 = 32;
+/// Switches the `trace` command prints.
+const TRACE_SHOWN: i64 = 16;
 const MTIME: u64 = CLINT_BASE + 0xbff8;
 const MTIMECMP: u64 = CLINT_BASE + 0x4000;
 /// `mie.MTIE`, and `mcause` for a machine timer interrupt.
@@ -140,11 +144,12 @@ const HELP: &str = "commands:
   tasks       list tasks with their switches and counts
   spawn KIND  start a task: spin
   yield       switch to the next task
+  trace       the last task switches, oldest first
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 15] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -158,6 +163,7 @@ const COMMANDS: [(&str, &str); 14] = [
     ("tasks", "cmd_tasks"),
     ("spawn", "cmd_spawn"),
     ("yield", "cmd_yield"),
+    ("trace", "cmd_trace"),
     ("halt", "cmd_halt"),
 ];
 
@@ -358,6 +364,14 @@ fn tasks(a: &mut Assembler) {
     a.sd(T3, CONTEXT_MEPC, SP);
     store_slot(a, SP, "task_sp", T1, T4);
     a.sd(T2, 0, T0);
+    a.la(T3, "trace_len");
+    a.ld(T4, 0, T3);
+    a.andi(T5, T4, TRACE_SIZE as i64 - 1);
+    a.la(T6, "trace");
+    a.add(T6, T6, T5);
+    a.sb(T2, 0, T6);
+    a.addi(T4, T4, 1);
+    a.sd(T4, 0, T3);
     load_slot(a, T3, "task_runs", T2);
     a.addi(T3, T3, 1);
     store_slot(a, T3, "task_runs", T2, T4);
@@ -1163,6 +1177,35 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0, S1]);
     a.ret();
 
+    // trace: the task ids of the last switches, oldest first. The length is
+    // read once, so switches that land while printing do not shift it.
+    a.label("cmd_trace");
+    push(a, &[RA, S0, S1]);
+    a.la_str(A0, "trace:");
+    a.call("puts");
+    a.la(T0, "trace_len");
+    a.ld(S1, 0, T0);
+    a.li(T1, TRACE_SHOWN);
+    a.mv(S0, ZERO);
+    a.bltu(S1, T1, "trace_next");
+    a.sub(S0, S1, T1);
+    a.label("trace_next");
+    a.bgeu(S0, S1, "trace_done");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.andi(T0, S0, TRACE_SIZE as i64 - 1);
+    a.la(T1, "trace");
+    a.add(T1, T1, T0);
+    a.lbu(A0, 0, T1);
+    a.call("put_dec");
+    a.addi(S0, S0, 1);
+    a.j("trace_next");
+    a.label("trace_done");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    pop(a, &[RA, S0, S1]);
+    a.ret();
+
     // yield: raise a machine software interrupt. The handler runs before
     // the next instruction and is where the task switch happens.
     a.label("cmd_yield");
@@ -1229,6 +1272,8 @@ fn data(a: &mut Assembler) {
     a.bss("task_count", MAX_TASKS * 8, 8);
     a.bss("task_runs", MAX_TASKS * 8, 8);
     a.bss("current", 8, 8);
+    a.bss("trace", TRACE_SIZE, 8);
+    a.bss("trace_len", 8, 8);
     a.bss("task_stacks", (MAX_TASKS - 1) * STACK_SIZE, 16);
     a.bss("stack", STACK_SIZE, 16);
     a.bss("stack_top", 0, 16);
@@ -1377,6 +1422,11 @@ impl Machine {
     pub fn task_runs(&self, id: u64) -> u64 {
         assert!(id < MAX_TASKS);
         self.word("task_runs", id)
+    }
+
+    /// Task switches since boot.
+    pub fn switches(&self) -> u64 {
+        self.word("trace_len", 0)
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.

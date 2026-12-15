@@ -1353,6 +1353,10 @@ fn data(a: &mut Assembler) {
     a.bss("ticks", 8, 8);
     a.bss("last_cr", 8, 8);
     a.bss("line", LINE_MAX as u64 + 1, 8);
+    a.bss("disk_dma", PAGE_SIZE, PAGE_SIZE);
+    a.bss("disk_ready", 8, 8);
+    a.bss("disk_sectors", 8, 8);
+    a.bss("disk_avail", 8, 8);
     a.bss("task_live", MAX_TASKS * 8, 8);
     a.bss("task_sp", MAX_TASKS * 8, 8);
     a.bss("task_kind", MAX_TASKS * 8, 8);
@@ -1715,6 +1719,19 @@ mod tests {
             );
             assert_eq!(sp % 16, 0, "task {id}");
         }
+    }
+
+    #[test]
+    fn the_disk_dma_page_is_page_aligned_inside_bss() {
+        let program = program();
+        let label = |name: &str| program.label(name).unwrap();
+        assert_eq!(label("disk_dma") % PAGE_SIZE, 0);
+        assert!(label("disk_dma") >= label("bss_start"));
+        assert!(label("disk_dma") + PAGE_SIZE <= label("bss_end"));
+        for word in ["disk_ready", "disk_sectors", "disk_avail"] {
+            assert_eq!(label(word) % 8, 0, "{word}");
+        }
+        assert!(program.end() <= RAM_SIZE as u64);
     }
 
     #[test]

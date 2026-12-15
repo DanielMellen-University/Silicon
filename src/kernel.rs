@@ -132,11 +132,12 @@ const HELP: &str = "commands:
   fault       load from an unmapped page and recover
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
+  tasks       list the kernel tasks
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 12] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -147,6 +148,7 @@ const COMMANDS: [(&str, &str); 11] = [
     ("fault", "cmd_fault"),
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
+    ("tasks", "cmd_tasks"),
     ("halt", "cmd_halt"),
 ];
 
@@ -227,6 +229,17 @@ fn boot(a: &mut Assembler) {
 
     a.label("halt");
     a.j("halt");
+}
+
+/// What each task slot runs, by `task_kind` value.
+const KINDS: [&str; 1] = ["shell"];
+
+/// Load word `id` of the task table `table` into `dst`. Clobbers `T6`.
+fn load_slot(a: &mut Assembler, dst: Reg, table: &str, id: Reg) {
+    a.la(dst, table);
+    a.slli(T6, id, 3);
+    a.add(dst, dst, T6);
+    a.ld(dst, 0, dst);
 }
 
 /// Task bookkeeping. `sched_init` makes the console task 0, live and
@@ -908,6 +921,47 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA]);
     a.ret();
 
+    // tasks: one line per live task.
+    a.label("cmd_tasks");
+    push(a, &[RA, S0]);
+    a.la_str(A0, "tasks:\n");
+    a.call("puts");
+    a.li(S0, 0);
+    a.label("tasks_next");
+    a.li(T0, MAX_TASKS as i64);
+    a.bgeu(S0, T0, "tasks_done");
+    load_slot(a, T0, "task_live", S0);
+    a.beqz(T0, "tasks_skip");
+    a.la_str(A0, "  ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    load_slot(a, T1, "task_kind", S0);
+    a.la(T0, "kind_names");
+    a.slli(T1, T1, 3);
+    a.add(T0, T0, T1);
+    a.ld(A0, 0, T0);
+    a.call("puts");
+    a.li(A0, i64::from(b' '));
+    a.call("putc");
+    a.la(T0, "current");
+    a.ld(T0, 0, T0);
+    a.la_str(A0, "ready");
+    a.bne(S0, T0, "tasks_state");
+    a.la_str(A0, "running");
+    a.label("tasks_state");
+    a.call("puts");
+    a.li(A0, i64::from(b'\n'));
+    a.call("putc");
+    a.label("tasks_skip");
+    a.addi(S0, S0, 1);
+    a.j("tasks_next");
+    a.label("tasks_done");
+    pop(a, &[RA, S0]);
+    a.ret();
+
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");
     a.call("puts");
@@ -923,6 +977,10 @@ fn data(a: &mut Assembler) {
     for index in 0..CAUSES.len() {
         a.address(&format!("cause_{index}"));
     }
+    a.label("kind_names");
+    for index in 0..KINDS.len() {
+        a.address(&format!("kind_{index}"));
+    }
     a.label("command_table");
     for (name, handler) in COMMANDS {
         a.address(&format!("name_{name}"));
@@ -933,6 +991,10 @@ fn data(a: &mut Assembler) {
     for (index, cause) in CAUSES.iter().enumerate() {
         a.label(&format!("cause_{index}"));
         a.asciz(cause);
+    }
+    for (index, kind) in KINDS.iter().enumerate() {
+        a.label(&format!("kind_{index}"));
+        a.asciz(kind);
     }
     for (name, _) in COMMANDS {
         a.label(&format!("name_{name}"));

@@ -58,6 +58,7 @@ fn help_lists_every_command() {
         "fault",
         "vm",
         "protect",
+        "tasks",
         "halt",
     ] {
         assert!(output.contains(&format!("\n  {command} ")), "{command}");

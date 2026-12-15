@@ -93,6 +93,29 @@ fn traps_and_faults_return_to_the_console_on_both_paths() {
 }
 
 #[test]
+fn task_commands_agree_on_both_paths() {
+    let printed = run_script(&[
+        "spawn",
+        "spawn yield",
+        "sleep 6",
+        "tasks",
+        "trace",
+        "yield",
+        "info",
+        "kill 1",
+        "sleep 3",
+        "tasks",
+        "trace",
+    ]);
+    assert_eq!(printed[0], "spawn\nspawned 1 (spin)\n> ");
+    assert!(printed[3].contains("1 spin ready runs "), "{}", printed[3]);
+    assert!(printed[3].contains("2 yield ready runs "), "{}", printed[3]);
+    assert!(printed[6].ends_with("tasks live: 3\n> "), "{}", printed[6]);
+    assert_eq!(printed[7], "kill 1\nkilled 1\n> ");
+    assert!(!printed[9].contains("1 spin"), "{}", printed[9]);
+}
+
+#[test]
 fn paging_commands_agree_on_both_paths() {
     let printed = run_script(&["vm", "vm", "protect", "vm"]);
     assert!(printed[0].contains("paging: sv39"), "{}", printed[0]);

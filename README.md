@@ -8,6 +8,7 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
 - [docs/demo.md](docs/demo.md) has the steps for recording a demo.
+- [LICENSE](LICENSE) is the MIT license.
 
 ## Contents
 

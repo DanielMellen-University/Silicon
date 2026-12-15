@@ -19,6 +19,15 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 - [Benchmarks](#benchmarks)
 - [Known limits](#known-limits)
 
+## Features
+
+- RV64IM interpreter with `FENCE.I`, static ELF loading and traps reported to the caller or delivered to guest handlers.
+- Machine and supervisor privilege modes, control registers, trap delegation and Sv39 paging with 4 KiB, 2 MiB and 1 GiB pages.
+- Devices on the QEMU `virt` layout: CLINT timer, PLIC, 16550 UART and a virtio block disk.
+- Baseline JIT to x86-64 on Linux with a block cache, checked against the interpreter by differential testing on random programs and the upstream riscv-tests.
+- A kernel written in RISC-V assembly with the in-repo assembler: Sv39, traps, timer ticks, a shell, cooperative and timer-driven tasks, and a virtio disk driver.
+- No dependencies outside the Rust standard library.
+
 ## Build and test
 
 ```sh

@@ -529,6 +529,13 @@ fn disk_driver(a: &mut Assembler) {
         i64::from(virtio_blk::status::DRIVER_OK | DISK_STATUS_FEATURES),
     );
     a.sw(T1, reg::STATUS as i64, T0);
+    // The capacity in sectors is the first 64-bit word of config space.
+    a.lwu(T1, reg::CONFIG as i64, T0);
+    a.lwu(T2, reg::CONFIG as i64 + 4, T0);
+    a.slli(T2, T2, 32);
+    a.or(T1, T1, T2);
+    a.la(T2, "disk_sectors");
+    a.sd(T1, 0, T2);
     a.li(A0, DiskError::None as i64);
     a.ret();
     a.label("disk_absent");
@@ -1255,6 +1262,11 @@ fn commands(a: &mut Assembler) {
     a.la(T0, "disk_features");
     a.ld(A0, 0, T0);
     a.call("put_hex");
+    a.la_str(A0, "\nsectors: ");
+    a.call("puts");
+    a.la(T0, "disk_sectors");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
     a.la_str(A0, "\n");
     a.j("disk_say");
     a.label("disk_none");

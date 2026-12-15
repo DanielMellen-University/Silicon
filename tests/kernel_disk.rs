@@ -2,7 +2,7 @@
 //! device in `silicon::virtio_blk`.
 
 use silicon::kernel::{Machine, STEP_BUDGET, Stop};
-use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, status};
+use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, VirtioBlk, status};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -23,7 +23,7 @@ fn disk_finds_the_virtio_block_device() {
     let mut machine = booted();
     assert_eq!(
         type_in(&mut machine, "disk\n"),
-        "disk\ndisk: virtio block device\nfeatures: 0x40\n> "
+        "disk\ndisk: virtio block device\nfeatures: 0x40\nsectors: 8\n> "
     );
 }
 
@@ -64,6 +64,20 @@ fn disk_sets_up_one_queue_in_its_dma_page_and_goes_live() {
         disk.status(),
         status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK
     );
+}
+
+#[test]
+fn disk_reports_the_capacity_of_whatever_image_is_attached() {
+    for sectors in [1, 3, 100, 70_000] {
+        let mut machine = Machine::boot_with_disk(VirtioBlk::new_sectors(sectors));
+        assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);
+        machine.take_output();
+        let output = type_in(&mut machine, "disk\n");
+        assert!(
+            output.ends_with(&format!("\nsectors: {sectors}\n> ")),
+            "{output}"
+        );
+    }
 }
 
 #[test]

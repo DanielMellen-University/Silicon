@@ -116,6 +116,29 @@ fn task_commands_agree_on_both_paths() {
 }
 
 #[test]
+fn disk_commands_print_the_same_sectors_on_both_paths() {
+    let printed = run_script(&[
+        "disk", "read 0", "cat 0", "read 1", "read 9", "cat", "read 7", "cat 5", "disk",
+    ]);
+    assert!(printed[0].ends_with("sectors: 8\n> "), "{}", printed[0]);
+    assert!(
+        printed[1].contains(" |Silicon demo dis|\n"),
+        "{}",
+        printed[1]
+    );
+    assert!(
+        printed[2].contains("virtio block driver.\n> "),
+        "{}",
+        printed[2]
+    );
+    assert!(printed[3].contains("00f0: f0 f1 f2"), "{}", printed[3]);
+    assert!(printed[4].contains("past the end"), "{}", printed[4]);
+    assert_eq!(printed[5], "cat\nusage: cat N\n> ");
+    assert_eq!(printed[7], "cat 5\nsector 5\n> ");
+    assert_eq!(printed[0], printed[8]);
+}
+
+#[test]
 fn paging_commands_agree_on_both_paths() {
     let printed = run_script(&["vm", "vm", "protect", "vm"]);
     assert!(printed[0].contains("paging: sv39"), "{}", printed[0]);

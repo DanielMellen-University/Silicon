@@ -146,7 +146,16 @@ fn time_jit(steps: u64, make: &impl Fn() -> Cpu) -> (f64, Jit) {
     (start.elapsed().as_secs_f64(), jit)
 }
 
-fn compare(name: &str, steps: u64, repeats: usize, make: impl Fn() -> Cpu) {
+/// One line of the summary table.
+struct Row {
+    name: String,
+    steps: u64,
+    interpreter: f64,
+    jit: f64,
+    native: f64,
+}
+
+fn compare(name: &str, steps: u64, repeats: usize, rows: &mut Vec<Row>, make: impl Fn() -> Cpu) {
     let interpreter_samples: Vec<f64> = (0..repeats)
         .map(|_| time_interpreter(steps, &make))
         .collect();
@@ -190,6 +199,34 @@ fn compare(name: &str, steps: u64, repeats: usize, make: impl Fn() -> Cpu) {
         "{name}: the JIT and interpreter disagree"
     );
     println!("  same state   true");
+    rows.push(Row {
+        name: name.to_owned(),
+        steps,
+        interpreter: mips(interpreted),
+        jit: mips(jitted),
+        native: jit.stats().native_share(),
+    });
+}
+
+/// Print the results as a Markdown table, ready to paste into the README.
+fn table(rows: &[Row]) {
+    println!("\n| Workload | Steps | Interpreter | JIT | Speedup | Native steps |");
+    println!("| --- | --- | --- | --- | --- | --- |");
+    for row in rows {
+        println!(
+            "| {} | {} | {:.1} MIPS | {:.1} MIPS | {:.1}x | {:.0}% |",
+            row.name,
+            row.steps,
+            row.interpreter,
+            row.jit,
+            row.jit / row.interpreter,
+            if row.native.is_nan() {
+                "-".to_owned()
+            } else {
+                format!("{:.0}%", 100.0 * row.native)
+            }
+        );
+    }
 }
 
 fn report(stats: &Stats) {
@@ -252,7 +289,7 @@ const CONSOLE_SCRIPT: &str =
     "help\ndisk\ncat 0\nread 1\nspawn\nspawn yield\nsleep 4\ntasks\ntrace\nkill 1\n";
 
 /// Boot the kernel and run the demo script through its console.
-fn console_workload(repeats: usize) {
+fn console_workload(repeats: usize, rows: &mut Vec<Row>) {
     let mut interpreter = Vec::new();
     let mut jitted = Vec::new();
     let mut steps = 0;
@@ -284,18 +321,26 @@ fn console_workload(repeats: usize) {
     );
     println!("  speedup      {:.2}x", a / b);
     println!("  same output  true");
+    rows.push(Row {
+        name: "kernel console session".to_owned(),
+        steps,
+        interpreter: steps as f64 / a / 1e6,
+        jit: steps as f64 / b / 1e6,
+        native: f64::NAN,
+    });
 }
 fn main() {
     let iterations: u64 = env::args().nth(1).map_or(2_000_000, |arg| {
         arg.parse().expect("ITERATIONS is a number")
     });
     println!("{}", host());
+    let mut rows = Vec::new();
     let repeats: usize = env::args()
         .nth(2)
         .map_or(5, |arg| arg.parse().expect("REPEATS is a number"));
     assert!(repeats > 0, "REPEATS must be at least 1");
     let code = hash_loop(iterations as i64);
-    compare("hash loop", iterations * 11 + 4, repeats, || {
+    compare("hash loop", iterations * 11 + 4, repeats, &mut rows, || {
         let mut cpu = Cpu::new(64 * 1024, BASE);
         cpu.memory.write(BASE, &code).unwrap();
         cpu
@@ -314,12 +359,13 @@ fn main() {
         steps += 1;
     }
     assert_eq!(probe.reg(10), 6542, "primes below 65536");
-    compare("sieve", steps, repeats, make);
+    compare("sieve", steps, repeats, &mut rows, make);
 
     let image = kernel::image();
-    compare("kernel boot", 4_000_000, repeats, || {
+    compare("kernel boot", 4_000_000, repeats, &mut rows, || {
         Cpu::from_elf(&image, kernel::RAM_SIZE).unwrap()
     });
 
-    console_workload(repeats);
+    console_workload(repeats, &mut rows);
+    table(&rows);
 }

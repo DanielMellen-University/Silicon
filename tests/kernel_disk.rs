@@ -119,7 +119,24 @@ fn dumped(output: &str, sector: usize) -> Vec<u8> {
             "{line}"
         );
         assert_eq!(offset.len(), 4);
-        bytes.extend(hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()));
+        let (hex, text) = hex.split_once(" |").unwrap_or_else(|| panic!("{line:?}"));
+        let chunk: Vec<u8> = hex
+            .split(' ')
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect();
+        assert_eq!(chunk.len(), 16, "{line}");
+        let shown: String = chunk
+            .iter()
+            .map(|&b| {
+                if (b' '..127).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        assert_eq!(text, format!("{shown}|"), "{line}");
+        bytes.extend(chunk);
     }
     bytes
 }
@@ -132,6 +149,7 @@ fn read_pulls_a_sector_through_the_virtqueue() {
         output.starts_with("read 0\nsector 0:\n0000: 53 69 6c 69 63 6f 6e 20"),
         "{output}"
     );
+    assert!(output.contains(" |Silicon demo dis|\n"), "{output}");
     assert_eq!(dumped(&output, 0), &demo_disk().image()[..SECTOR_SIZE]);
     let disk = machine.cpu().disk.as_ref().unwrap();
     assert_eq!(disk.read_count(), 1);

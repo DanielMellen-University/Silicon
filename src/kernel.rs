@@ -484,18 +484,47 @@ fn disk_driver(a: &mut Assembler) {
         i64::from(virtio_blk::status::ACKNOWLEDGE | virtio_blk::status::DRIVER),
     );
     a.sw(T1, reg::STATUS as i64, T0);
+    // Accept the features the driver uses out of what the device offers.
+    a.sw(ZERO, reg::DEVICE_FEATURES_SEL as i64, T0);
+    a.lw(T1, reg::DEVICE_FEATURES as i64, T0);
+    a.andi(T1, T1, DISK_FEATURES as i64);
+    a.la(T2, "disk_features");
+    a.sd(T1, 0, T2);
+    a.sw(ZERO, reg::DRIVER_FEATURES_SEL as i64, T0);
+    a.sw(T1, reg::DRIVER_FEATURES as i64, T0);
+    a.li(T1, 1);
+    a.sw(T1, reg::DRIVER_FEATURES_SEL as i64, T0);
+    a.sw(ZERO, reg::DRIVER_FEATURES as i64, T0);
+    // The device keeps FEATURES_OK only if it accepts the subset.
+    a.li(T1, i64::from(DISK_STATUS_FEATURES));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.lw(T1, reg::STATUS as i64, T0);
+    a.andi(T1, T1, i64::from(virtio_blk::status::FEATURES_OK));
+    a.beqz(T1, "disk_rejected");
     a.li(A0, DiskError::None as i64);
     a.ret();
     a.label("disk_absent");
     a.li(A0, DiskError::NoDevice as i64);
     a.ret();
+    a.label("disk_rejected");
+    a.li(T1, i64::from(virtio_blk::status::FAILED));
+    a.sw(T1, reg::STATUS as i64, T0);
+    a.li(A0, DiskError::Rejected as i64);
+    a.ret();
 }
+
+/// Feature bits the driver uses: the device's block size.
+const DISK_FEATURES: u64 = virtio_blk::FEATURE_BLK_SIZE;
+/// Status once the driver has acknowledged itself and asked for FEATURES_OK.
+const DISK_STATUS_FEATURES: u8 =
+    virtio_blk::status::ACKNOWLEDGE | virtio_blk::status::DRIVER | virtio_blk::status::FEATURES_OK;
 
 /// Why `disk_init` or a transfer failed, as the driver's return codes.
 #[derive(Clone, Copy)]
 enum DiskError {
     None = 0,
     NoDevice = 1,
+    Rejected = 2,
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -1181,16 +1210,25 @@ fn commands(a: &mut Assembler) {
 
     // disk: bring up the virtio block device and describe it.
     a.label("cmd_disk");
-    push(a, &[RA]);
+    push(a, &[RA, S0]);
     a.call("disk_init");
+    a.mv(S0, A0);
     a.bnez(A0, "disk_none");
-    a.la_str(A0, "disk: virtio block device\n");
+    a.la_str(A0, "disk: virtio block device\nfeatures: ");
+    a.call("puts");
+    a.la(T0, "disk_features");
+    a.ld(A0, 0, T0);
+    a.call("put_hex");
+    a.la_str(A0, "\n");
     a.j("disk_say");
     a.label("disk_none");
     a.la_str(A0, "disk: no virtio block device\n");
+    a.li(T0, DiskError::Rejected as i64);
+    a.bne(S0, T0, "disk_say");
+    a.la_str(A0, "disk: the device rejected the features\n");
     a.label("disk_say");
     a.call("puts");
-    pop(a, &[RA]);
+    pop(a, &[RA, S0]);
     a.ret();
 
     // tasks: one line per live task.
@@ -1412,6 +1450,7 @@ fn data(a: &mut Assembler) {
     a.bss("disk_ready", 8, 8);
     a.bss("disk_sectors", 8, 8);
     a.bss("disk_avail", 8, 8);
+    a.bss("disk_features", 8, 8);
     a.bss("task_live", MAX_TASKS * 8, 8);
     a.bss("task_sp", MAX_TASKS * 8, 8);
     a.bss("task_kind", MAX_TASKS * 8, 8);

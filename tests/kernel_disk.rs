@@ -2,7 +2,7 @@
 //! device in `silicon::virtio_blk`.
 
 use silicon::kernel::{Machine, STEP_BUDGET, Stop};
-use silicon::virtio_blk::status;
+use silicon::virtio_blk::{FEATURE_BLK_SIZE, FEATURE_FLUSH, status};
 
 fn booted() -> Machine {
     let mut machine = Machine::boot();
@@ -23,7 +23,7 @@ fn disk_finds_the_virtio_block_device() {
     let mut machine = booted();
     assert_eq!(
         type_in(&mut machine, "disk\n"),
-        "disk\ndisk: virtio block device\n> "
+        "disk\ndisk: virtio block device\nfeatures: 0x40\n> "
     );
 }
 
@@ -33,7 +33,27 @@ fn disk_announces_the_driver_to_the_device() {
     assert_eq!(machine.cpu().disk.as_ref().unwrap().status(), 0);
     type_in(&mut machine, "disk\n");
     let status = machine.cpu().disk.as_ref().unwrap().status();
-    assert_eq!(status, status::ACKNOWLEDGE | status::DRIVER);
+    assert_eq!(
+        status & (status::ACKNOWLEDGE | status::DRIVER),
+        status::ACKNOWLEDGE | status::DRIVER
+    );
+}
+
+#[test]
+fn disk_accepts_only_the_block_size_feature_and_keeps_features_ok() {
+    let mut machine = booted();
+    type_in(&mut machine, "disk\n");
+    let disk = machine.cpu().disk.as_ref().unwrap();
+    assert_eq!(disk.driver_features(), FEATURE_BLK_SIZE);
+    assert_ne!(
+        disk.device_features() & FEATURE_FLUSH,
+        0,
+        "offered, not taken"
+    );
+    assert_eq!(
+        disk.status(),
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK
+    );
 }
 
 #[test]

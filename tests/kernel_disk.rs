@@ -135,6 +135,37 @@ fn read_follows_the_sector_number_through_every_sector_of_the_disk() {
 }
 
 #[test]
+fn read_wants_a_sector_number() {
+    let mut machine = booted();
+    for line in ["read", "read x", "read 3x", "read -1"] {
+        assert_eq!(
+            type_in(&mut machine, &format!("{line}\n")),
+            format!("{line}\nusage: read N\n> "),
+            "{line}"
+        );
+    }
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 0);
+    assert!(type_in(&mut machine, "read 3 \n").contains("sector 3 read"));
+}
+
+#[test]
+fn read_refuses_sectors_past_the_end_without_asking_the_device() {
+    let mut machine = booted();
+    for sector in ["8", "9", "1000000", "18446744073709551615"] {
+        let output = type_in(&mut machine, &format!("read {sector}\n"));
+        assert_eq!(
+            output,
+            format!(
+                "read {sector}\nread: sector {} is past the end, the disk has 8 sectors\n> ",
+                sector.parse::<u64>().unwrap()
+            )
+        );
+    }
+    assert_eq!(machine.cpu().disk.as_ref().unwrap().read_count(), 0);
+    assert!(type_in(&mut machine, "read 7\n").contains("sector 7 read"));
+}
+
+#[test]
 fn disk_reports_a_bus_with_no_device() {
     let mut machine = Machine::boot_without_disk();
     assert_eq!(machine.run(STEP_BUDGET), Stop::WaitingForInput);

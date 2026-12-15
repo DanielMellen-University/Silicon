@@ -1376,11 +1376,21 @@ fn commands(a: &mut Assembler) {
 
     // read N: read sector N and say how it went.
     a.label("cmd_read");
-    push(a, &[RA, S0]);
+    push(a, &[RA, S0, S1]);
+    a.mv(S1, A0);
     a.call("parse_dec");
     a.mv(S0, A0);
+    a.beq(A1, S1, "read_usage");
+    a.lbu(T0, 0, A1);
+    a.beqz(T0, "read_number");
+    a.li(T1, i64::from(b' '));
+    a.bne(T0, T1, "read_usage");
+    a.label("read_number");
     a.call("disk_open");
     a.bnez(A0, "read_failed");
+    a.la(T0, "disk_sectors");
+    a.ld(T1, 0, T0);
+    a.bgeu(S0, T1, "read_range");
     a.mv(A0, S0);
     a.call("disk_read");
     a.bnez(A0, "read_failed");
@@ -1394,8 +1404,25 @@ fn commands(a: &mut Assembler) {
     a.label("read_failed");
     a.la_str(A0, "read failed\n");
     a.call("puts");
+    a.j("read_end");
+    a.label("read_usage");
+    a.la_str(A0, "usage: read N\n");
+    a.call("puts");
+    a.j("read_end");
+    a.label("read_range");
+    a.la_str(A0, "read: sector ");
+    a.call("puts");
+    a.mv(A0, S0);
+    a.call("put_dec");
+    a.la_str(A0, " is past the end, the disk has ");
+    a.call("puts");
+    a.la(T0, "disk_sectors");
+    a.ld(A0, 0, T0);
+    a.call("put_dec");
+    a.la_str(A0, " sectors\n");
+    a.call("puts");
     a.label("read_end");
-    pop(a, &[RA, S0]);
+    pop(a, &[RA, S0, S1]);
     a.ret();
 
     // tasks: one line per live task.

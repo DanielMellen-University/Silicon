@@ -11,6 +11,7 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 
 ## Contents
 
+- [Try it](#try-it)
 - [Features](#features)
 - [Build and test](#build-and-test)
 - [Upstream RV64 tests](#upstream-rv64-tests)
@@ -18,6 +19,17 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 - [Architecture](#architecture)
 - [Benchmarks](#benchmarks)
 - [Known limits](#known-limits)
+
+## Try it
+
+```sh
+cargo run --release --example kernel        # boot the kernel, type commands, Ctrl-D leaves
+printf 'disk\ncat 0\nhalt\n' | cargo run --release --example kernel
+cargo run --release --example kernel -- --jit
+```
+
+The shell answers `help`, and the [command table](#tiny-kernel) lists the
+rest, including `spawn`, `tasks`, `disk`, `read` and `cat`.
 
 ## Features
 

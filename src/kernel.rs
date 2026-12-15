@@ -189,6 +189,7 @@ fn boot(a: &mut Assembler) {
     a.la(T0, "machine_trap");
     a.csrw(MTVEC, T0);
     a.call("uart_init");
+    a.call("sched_init");
     a.call("vm_init");
     a.li(T0, DELEGATED);
     a.csrw(MEDELEG, T0);
@@ -226,6 +227,16 @@ fn boot(a: &mut Assembler) {
 
     a.label("halt");
     a.j("halt");
+}
+
+/// Task bookkeeping. `sched_init` makes the console task 0, live and
+/// current.
+fn tasks(a: &mut Assembler) {
+    a.label("sched_init");
+    a.la(T0, "task_live");
+    a.li(T1, 1);
+    a.sd(T1, 0, T0);
+    a.ret();
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -940,6 +951,7 @@ fn data(a: &mut Assembler) {
 pub fn program() -> Program {
     let mut a = Assembler::new(BASE);
     boot(&mut a);
+    tasks(&mut a);
     uart_driver(&mut a);
     numbers(&mut a);
     vm(&mut a);
@@ -1045,6 +1057,23 @@ impl Machine {
         let address = self.program.label("ticks").unwrap();
         let bytes = self.cpu.memory.read(address, 8).unwrap();
         u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// The `index`th 64-bit word at the kernel label `name`.
+    fn word(&self, name: &str, index: u64) -> u64 {
+        let address = self.program.label(name).unwrap() + index * 8;
+        let bytes = self.cpu.memory.read(address, 8).unwrap();
+        u64::from_le_bytes(bytes.try_into().unwrap())
+    }
+
+    /// The task slot the kernel is running right now.
+    pub fn current_task(&self) -> u64 {
+        self.word("current", 0)
+    }
+
+    /// Whether task slot `id` holds a task.
+    pub fn task_live(&self, id: u64) -> bool {
+        id < MAX_TASKS && self.word("task_live", id) != 0
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.
@@ -1172,6 +1201,15 @@ mod tests {
         assert_eq!(stacks % 16, 0);
         assert_eq!(label("stack") - stacks, (MAX_TASKS - 1) * STACK_SIZE);
         assert!(program.end() <= RAM_SIZE as u64);
+    }
+
+    #[test]
+    fn the_console_is_the_only_task_after_boot() {
+        let mut machine = Machine::boot();
+        machine.run(STEP_BUDGET);
+        assert_eq!(machine.current_task(), 0);
+        assert!(machine.task_live(0));
+        assert!((1..=MAX_TASKS).all(|id| !machine.task_live(id)));
     }
 
     #[test]

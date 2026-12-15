@@ -501,6 +501,34 @@ fn disk_driver(a: &mut Assembler) {
     a.lw(T1, reg::STATUS as i64, T0);
     a.andi(T1, T1, i64::from(virtio_blk::status::FEATURES_OK));
     a.beqz(T1, "disk_rejected");
+    // One queue in the DMA page. Fresh rings start at index 0 on both
+    // sides, since the device restarts its own at QUEUE_READY.
+    a.sw(ZERO, reg::QUEUE_SEL as i64, T0);
+    a.lw(T1, reg::QUEUE_NUM_MAX as i64, T0);
+    a.li(T2, DISK_QUEUE as i64);
+    a.bltu(T1, T2, "disk_rejected");
+    a.sw(T2, reg::QUEUE_NUM as i64, T0);
+    a.la(T3, "disk_dma");
+    a.sw(ZERO, DMA_AVAIL, T3);
+    a.sw(ZERO, DMA_USED, T3);
+    a.la(T4, "disk_avail");
+    a.sd(ZERO, 0, T4);
+    for (low, high, offset) in [
+        (reg::QUEUE_DESC_LOW, reg::QUEUE_DESC_HIGH, DMA_DESC),
+        (reg::QUEUE_AVAIL_LOW, reg::QUEUE_AVAIL_HIGH, DMA_AVAIL),
+        (reg::QUEUE_USED_LOW, reg::QUEUE_USED_HIGH, DMA_USED),
+    ] {
+        a.addi(T4, T3, offset);
+        a.sw(T4, low as i64, T0);
+        a.sw(ZERO, high as i64, T0);
+    }
+    a.li(T1, 1);
+    a.sw(T1, reg::QUEUE_READY as i64, T0);
+    a.li(
+        T1,
+        i64::from(virtio_blk::status::DRIVER_OK | DISK_STATUS_FEATURES),
+    );
+    a.sw(T1, reg::STATUS as i64, T0);
     a.li(A0, DiskError::None as i64);
     a.ret();
     a.label("disk_absent");
@@ -512,6 +540,14 @@ fn disk_driver(a: &mut Assembler) {
     a.li(A0, DiskError::Rejected as i64);
     a.ret();
 }
+
+/// Entries in the disk's virtqueue.
+const DISK_QUEUE: u64 = 8;
+/// Where the driver's DMA page keeps the queue: the descriptor table, the
+/// available ring and the used ring.
+const DMA_DESC: i64 = 0;
+const DMA_AVAIL: i64 = 128;
+const DMA_USED: i64 = 256;
 
 /// Feature bits the driver uses: the device's block size.
 const DISK_FEATURES: u64 = virtio_blk::FEATURE_BLK_SIZE;
@@ -1841,6 +1877,16 @@ mod tests {
             assert_eq!(label(word) % 8, 0, "{word}");
         }
         assert!(program.end() <= RAM_SIZE as u64);
+    }
+
+    #[test]
+    fn the_queue_regions_fit_the_dma_page_with_the_alignment_virtio_needs() {
+        assert!(DMA_DESC + 16 * DISK_QUEUE as i64 <= DMA_AVAIL);
+        // Available ring: flags, idx, ring, used_event.
+        assert!(DMA_AVAIL + 6 + 2 * DISK_QUEUE as i64 <= DMA_USED);
+        // Used ring: flags, idx, ring of (id, len), avail_event.
+        assert!(DMA_USED + 6 + 8 * DISK_QUEUE as i64 <= PAGE_SIZE as i64);
+        assert_eq!((DMA_DESC % 16, DMA_AVAIL % 2, DMA_USED % 4), (0, 0, 0));
     }
 
     #[test]

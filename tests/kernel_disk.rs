@@ -50,9 +50,19 @@ fn disk_accepts_only_the_block_size_feature_and_keeps_features_ok() {
         0,
         "offered, not taken"
     );
+    assert!(disk.status() & status::FEATURES_OK != 0);
+}
+
+#[test]
+fn disk_sets_up_one_queue_in_its_dma_page_and_goes_live() {
+    let mut machine = booted();
+    type_in(&mut machine, "disk\n");
+    let disk = machine.cpu().disk.as_ref().unwrap();
+    assert!(disk.is_driver_ok() && disk.queue_ready());
+    assert_eq!(disk.queue_num(), 8);
     assert_eq!(
         disk.status(),
-        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK
+        status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK | status::DRIVER_OK
     );
 }
 

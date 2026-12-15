@@ -281,6 +281,8 @@ fn tasks(a: &mut Assembler) {
     a.la(T0, "task_live");
     a.li(T1, 1);
     a.sd(T1, 0, T0);
+    a.la(T0, "task_runs");
+    a.sd(T1, 0, T0);
     a.ret();
 
     // task_create(a0 = kind) -> a0 = id, or -1 when every slot is taken.
@@ -323,6 +325,7 @@ fn tasks(a: &mut Assembler) {
     store_slot(a, T1, "task_sp", T0, T2);
     store_slot(a, A0, "task_kind", T0, T2);
     store_slot(a, ZERO, "task_count", T0, T2);
+    store_slot(a, ZERO, "task_runs", T0, T2);
     a.li(T1, 1);
     store_slot(a, T1, "task_live", T0, T2);
     a.mv(A0, T0);
@@ -355,6 +358,9 @@ fn tasks(a: &mut Assembler) {
     a.sd(T3, CONTEXT_MEPC, SP);
     store_slot(a, SP, "task_sp", T1, T4);
     a.sd(T2, 0, T0);
+    load_slot(a, T3, "task_runs", T2);
+    a.addi(T3, T3, 1);
+    store_slot(a, T3, "task_runs", T2, T4);
     load_slot(a, SP, "task_sp", T2);
     for (slot, reg) in CONTEXT_REGS.into_iter().enumerate() {
         a.ld(reg, slot as i64 * 8, SP);
@@ -1088,6 +1094,10 @@ fn commands(a: &mut Assembler) {
     a.la_str(A0, "running");
     a.label("tasks_state");
     a.call("puts");
+    a.la_str(A0, " runs ");
+    a.call("puts");
+    load_slot(a, A0, "task_runs", S0);
+    a.call("put_dec");
     a.li(A0, i64::from(b'\n'));
     a.call("putc");
     a.label("tasks_skip");
@@ -1213,6 +1223,7 @@ fn data(a: &mut Assembler) {
     a.bss("task_sp", MAX_TASKS * 8, 8);
     a.bss("task_kind", MAX_TASKS * 8, 8);
     a.bss("task_count", MAX_TASKS * 8, 8);
+    a.bss("task_runs", MAX_TASKS * 8, 8);
     a.bss("current", 8, 8);
     a.bss("task_stacks", (MAX_TASKS - 1) * STACK_SIZE, 16);
     a.bss("stack", STACK_SIZE, 16);
@@ -1355,6 +1366,13 @@ impl Machine {
     pub fn task_count(&self, id: u64) -> u64 {
         assert!(id < MAX_TASKS);
         self.word("task_count", id)
+    }
+
+    /// How many times the kernel has switched to task `id`, counting the
+    /// console's start at boot.
+    pub fn task_runs(&self, id: u64) -> u64 {
+        assert!(id < MAX_TASKS);
+        self.word("task_runs", id)
     }
 
     /// Queue bytes for the kernel to read from the UART, one at a time.

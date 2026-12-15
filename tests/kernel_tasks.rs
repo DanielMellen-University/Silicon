@@ -43,8 +43,8 @@ fn spawn_fills_the_free_slots_in_order_and_then_refuses() {
         "spawn\nno free task slot\n> "
     );
     assert_eq!(
-        type_in(&mut machine, "tasks\n"),
-        "tasks\ntasks:\n  0 shell running\n  1 spin ready\n  2 spin ready\n  3 spin ready\n> "
+        without_numbers(&type_in(&mut machine, "tasks\n")),
+        "tasks\ntasks:\n  0 shell running runs N\n  1 spin ready runs N\n  2 spin ready runs N\n  3 spin ready runs N\n> "
     );
     assert!((0..4).all(|id| machine.task_live(id)));
 }
@@ -86,10 +86,43 @@ fn the_task_keeps_counting_across_every_switch() {
 }
 
 #[test]
+fn every_switch_is_counted_per_task() {
+    let mut machine = booted();
+    type_in(&mut machine, "spawn\nspawn\n");
+    type_in(&mut machine, "sleep 9\n");
+    let runs: Vec<u64> = (0..3).map(|id| machine.task_runs(id)).collect();
+    // Round robin over three live tasks: each gets about a third of the 9+ ticks.
+    for (id, &count) in runs.iter().enumerate() {
+        assert!(
+            (3..=6).contains(&count),
+            "task {id} ran {count} times: {runs:?}"
+        );
+    }
+    let listing = type_in(&mut machine, "tasks\n");
+    assert!(
+        listing.contains(&format!("runs {}\n", machine.task_runs(1))),
+        "{listing}"
+    );
+}
+
+/// A listing with every number after `runs` replaced by `N`.
+fn without_numbers(listing: &str) -> String {
+    listing
+        .split("runs ")
+        .enumerate()
+        .map(|(index, part)| match index {
+            0 => part.to_string(),
+            _ => format!("N{}", part.trim_start_matches(|c: char| c.is_ascii_digit())),
+        })
+        .collect::<Vec<_>>()
+        .join("runs ")
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(
         type_in(&mut machine, "tasks\n"),
-        "tasks\ntasks:\n  0 shell running\n> "
+        "tasks\ntasks:\n  0 shell running runs 1\n> "
     );
 }

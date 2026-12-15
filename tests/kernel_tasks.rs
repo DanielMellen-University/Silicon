@@ -54,7 +54,7 @@ fn spawn_rejects_an_unknown_kind() {
     let mut machine = booted();
     assert_eq!(
         type_in(&mut machine, "spawn nap\n"),
-        "spawn nap\nusage: spawn spin\n> "
+        "spawn nap\nusage: spawn spin|yield\n> "
     );
     assert!(!machine.task_live(1));
 }
@@ -167,6 +167,24 @@ fn trace_shows_round_robin_order_over_the_live_tasks() {
     for pair in ids.windows(2) {
         assert_eq!(pair[1], (pair[0] + 1) % 3, "{ids:?}");
     }
+}
+
+#[test]
+fn a_yielding_task_counts_once_per_turn_and_a_spinner_once_per_tick() {
+    let mut machine = booted();
+    assert_eq!(
+        type_in(&mut machine, "spawn yield\n"),
+        "spawn yield\nspawned 1 (yield)\n> "
+    );
+    type_in(&mut machine, "spawn spin\nsleep 12\n");
+    let (turns, count) = (machine.task_runs(1), machine.task_count(1));
+    assert!(count >= 4, "{count}");
+    assert!(turns.abs_diff(count) <= 2, "{turns} turns, {count} counted");
+    assert!(
+        machine.task_count(2) > 100 * count,
+        "{}",
+        machine.task_count(2)
+    );
 }
 
 #[test]

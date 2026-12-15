@@ -142,7 +142,7 @@ const HELP: &str = "commands:
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
   tasks       list tasks with their switches and counts
-  spawn KIND  start a task: spin
+  spawn KIND  start a task: spin or yield
   yield       switch to the next task
   trace       the last task switches, oldest first
   halt        stop the kernel
@@ -247,12 +247,13 @@ fn boot(a: &mut Assembler) {
 }
 
 /// What each task slot runs, by `task_kind` value.
-const KINDS: [&str; 2] = ["shell", "spin"];
+const KINDS: [&str; 3] = ["shell", "spin", "yield"];
 /// `task_kind` values and the `spawn` words that create them.
 const KIND_SPIN: i64 = 1;
-const SPAWNABLE: [(&str, i64); 1] = [("spin", KIND_SPIN)];
+const KIND_YIELD: i64 = 2;
+const SPAWNABLE: [(&str, i64); 2] = [("spin", KIND_SPIN), ("yield", KIND_YIELD)];
 /// Entry point of each kind: a label, with `shell` (0) having none.
-const ENTRIES: [&str; 2] = ["halt", "task_spin"];
+const ENTRIES: [&str; 3] = ["halt", "task_spin", "task_yield"];
 
 /// A saved task context, lowest address first: `ra`, `s0` to `s11`,
 /// then `mepc`. Above it, on the same stack, sits the trap frame the
@@ -397,6 +398,27 @@ fn tasks(a: &mut Assembler) {
     a.addi(S1, S1, 1);
     a.sd(S1, 0, S0);
     a.j("spin_loop");
+
+    // A task that gives up the CPU after every pass instead of waiting
+    // for the timer, so it counts once per turn.
+    a.label("task_yield");
+    a.la(S0, "task_count");
+    a.slli(T0, A0, 3);
+    a.add(S0, S0, T0);
+    a.li(S1, 0);
+    a.label("yield_loop");
+    a.addi(S1, S1, 1);
+    a.sd(S1, 0, S0);
+    a.call("yield_now");
+    a.j("yield_loop");
+
+    // yield_now: raise a machine software interrupt. The handler runs
+    // before the next instruction and is where the task switch happens.
+    a.label("yield_now");
+    a.li(T0, MSIP as i64);
+    a.li(T1, 1);
+    a.sw(T1, 0, T0);
+    a.ret();
 }
 
 /// Polled 16550 driver: `uart_init`, `putc(a0)`, `getc() -> a0`, `puts(a0)`.
@@ -1206,14 +1228,13 @@ fn commands(a: &mut Assembler) {
     pop(a, &[RA, S0, S1]);
     a.ret();
 
-    // yield: raise a machine software interrupt. The handler runs before
-    // the next instruction and is where the task switch happens.
     a.label("cmd_yield");
-    a.li(T0, MSIP as i64);
-    a.li(T1, 1);
-    a.sw(T1, 0, T0);
+    push(a, &[RA]);
+    a.call("yield_now");
     a.la_str(A0, "yielded\n");
-    a.j("puts");
+    a.call("puts");
+    pop(a, &[RA]);
+    a.ret();
 
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");

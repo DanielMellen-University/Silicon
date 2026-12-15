@@ -224,6 +224,26 @@ fn commands_typed_at_fixed_steps_leave_both_paths_in_the_same_state() {
 }
 
 #[test]
+fn tasks_switching_mid_run_leave_both_paths_in_the_same_state() {
+    let script = [
+        (40_000, "spawn\n"),
+        (80_000, "spawn yield\n"),
+        (120_000, "tasks\n"),
+        (160_000, "yield\n"),
+        (200_000, "trace\n"),
+        (240_000, "kill 1\n"),
+        (280_000, "fault\n"),
+        (320_000, "tasks\n"),
+    ];
+    for chunk in [499, 997, 4_001] {
+        let output = lockstep(&script, 400_000, chunk, Jit::new());
+        assert!(output.contains("spawned 2 (yield)"), "{output}");
+        assert!(output.contains("killed 1"), "{output}");
+        assert!(output.contains("back from fault"), "{output}");
+    }
+}
+
+#[test]
 fn each_timer_interrupt_lands_on_the_same_step() {
     let handler = silicon::kernel::program().label("machine_trap").unwrap();
     let mut reference = boot_cpu();

@@ -266,7 +266,7 @@ fn each_timer_interrupt_lands_on_the_same_step() {
     }
 }
 
-const COMMANDS: [&str; 12] = [
+const COMMANDS: [&str; 18] = [
     "help\n",
     "echo seeded\n",
     "uptime\n",
@@ -277,13 +277,19 @@ const COMMANDS: [&str; 12] = [
     "fault\n",
     "vm\n",
     "protect\n",
+    "spawn\n",
+    "spawn yield\n",
+    "tasks\n",
+    "trace\n",
+    "yield\n",
+    "kill 1\n",
     "echp\u{8}o x\n",
     "nope\n",
 ];
 
 #[test]
 fn seeded_command_scripts_agree_on_both_paths() {
-    for seed in 1..=10 {
+    for seed in 1..=40 {
         let mut rng = Rng::new(seed);
         let mut at = 30_000;
         let mut script = Vec::new();

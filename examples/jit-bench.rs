@@ -245,6 +245,9 @@ fn console_session(script: &str, use_jit: bool) -> (u64, String) {
     (steps, output)
 }
 
+/// Sessions per timed sample, so one sample lasts long enough to measure.
+const SESSION_RUNS: u32 = 20;
+
 const CONSOLE_SCRIPT: &str =
     "help\ndisk\ncat 0\nread 1\nspawn\nspawn yield\nsleep 4\ntasks\ntrace\nkill 1\n";
 
@@ -255,13 +258,19 @@ fn console_workload(repeats: usize) {
     let mut steps = 0;
     for _ in 0..repeats {
         let start = Instant::now();
-        let (taken, expected) = console_session(CONSOLE_SCRIPT, false);
-        interpreter.push(start.elapsed().as_secs_f64());
-        steps = taken;
+        let mut expected = String::new();
+        for _ in 0..SESSION_RUNS {
+            let (taken, output) = console_session(CONSOLE_SCRIPT, false);
+            steps = taken;
+            expected = output;
+        }
+        interpreter.push(start.elapsed().as_secs_f64() / SESSION_RUNS as f64);
         let start = Instant::now();
-        let (_, output) = console_session(CONSOLE_SCRIPT, true);
-        jitted.push(start.elapsed().as_secs_f64());
-        assert_eq!(output, expected, "kernel console: output differs");
+        for _ in 0..SESSION_RUNS {
+            let (_, output) = console_session(CONSOLE_SCRIPT, true);
+            assert_eq!(output, expected, "kernel console: output differs");
+        }
+        jitted.push(start.elapsed().as_secs_f64() / SESSION_RUNS as f64);
     }
     let (a, b) = (median(interpreter), median(jitted));
     println!("kernel console session: {steps} steps, median of {repeats}");

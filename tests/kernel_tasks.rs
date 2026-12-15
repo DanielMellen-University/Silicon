@@ -18,6 +18,15 @@ fn type_in(machine: &mut Machine, input: &str) -> String {
 }
 
 #[test]
+fn yield_with_no_other_task_returns_to_the_prompt() {
+    let mut machine = booted();
+    assert_eq!(type_in(&mut machine, "yield\n"), "yield\nyielded\n> ");
+    assert!(!machine.cpu().clint.software_pending());
+    assert_eq!(machine.current_task(), 0);
+    assert!(type_in(&mut machine, "info\n").contains("\ntraps taken: 0\n"));
+}
+
+#[test]
 fn tasks_lists_the_console_alone_after_boot() {
     let mut machine = booted();
     assert_eq!(

@@ -52,6 +52,11 @@ const MTIMECMP: u64 = CLINT_BASE + 0x4000;
 /// `mie.MTIE`, and `mcause` for a machine timer interrupt.
 const MTIE: i64 = 1 << 7;
 const TIMER_CAUSE: i64 = i64::MIN | 7;
+/// `mie.MSIE`, and `mcause` for a machine software interrupt, which
+/// `yield` raises through the CLINT's `msip` register.
+const MSIE: i64 = 1 << 3;
+const SOFTWARE_CAUSE: i64 = i64::MIN | 3;
+const MSIP: u64 = CLINT_BASE;
 const MIE: u16 = 0x304;
 const MTVEC: u16 = 0x305;
 const MEPC: u16 = 0x341;
@@ -133,11 +138,12 @@ const HELP: &str = "commands:
   vm          paging status and an aliased page check
   protect     store to a read-only page and recover
   tasks       list the kernel tasks
+  yield       switch to the next task
   halt        stop the kernel
 ";
 
 /// Console commands in dispatch order: name and handler label.
-const COMMANDS: [(&str, &str); 12] = [
+const COMMANDS: [(&str, &str); 13] = [
     ("help", "cmd_help"),
     ("echo", "cmd_echo"),
     ("uptime", "cmd_uptime"),
@@ -149,6 +155,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("vm", "cmd_vm"),
     ("protect", "cmd_protect"),
     ("tasks", "cmd_tasks"),
+    ("yield", "cmd_yield"),
     ("halt", "cmd_halt"),
 ];
 
@@ -198,7 +205,7 @@ fn boot(a: &mut Assembler) {
     a.la(T0, "trap_vector");
     a.csrw(STVEC, T0);
     a.call("timer_arm");
-    a.li(T0, MTIE);
+    a.li(T0, MTIE | MSIE);
     a.csrs(MIE, T0);
     a.li(T0, MPP);
     a.csrc(MSTATUS, T0);
@@ -483,6 +490,12 @@ fn traps(a: &mut Assembler) {
     a.call("timer_arm");
     a.j("machine_trap_return");
     a.label("machine_not_timer");
+    a.li(T0, SOFTWARE_CAUSE);
+    a.bne(S0, T0, "machine_not_software");
+    a.li(T0, MSIP as i64);
+    a.sw(ZERO, 0, T0);
+    a.j("machine_trap_return");
+    a.label("machine_not_software");
     a.bltz(S0, "machine_interrupt");
     report_exception(a, &MACHINE);
 
@@ -961,6 +974,15 @@ fn commands(a: &mut Assembler) {
     a.label("tasks_done");
     pop(a, &[RA, S0]);
     a.ret();
+
+    // yield: raise a machine software interrupt. The handler runs before
+    // the next instruction and is where the task switch happens.
+    a.label("cmd_yield");
+    a.li(T0, MSIP as i64);
+    a.li(T1, 1);
+    a.sw(T1, 0, T0);
+    a.la_str(A0, "yielded\n");
+    a.j("puts");
 
     a.label("cmd_halt");
     a.la_str(A0, "halted\n");

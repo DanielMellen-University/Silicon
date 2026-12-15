@@ -147,12 +147,12 @@ fn time_jit(steps: u64, make: &impl Fn() -> Cpu) -> (f64, Jit) {
 }
 
 fn compare(name: &str, steps: u64, repeats: usize, make: impl Fn() -> Cpu) {
-    let interpreted = median(
-        (0..repeats)
-            .map(|_| time_interpreter(steps, &make))
-            .collect(),
-    );
-    let jitted = median((0..repeats).map(|_| time_jit(steps, &make).0).collect());
+    let interpreter_samples: Vec<f64> = (0..repeats)
+        .map(|_| time_interpreter(steps, &make))
+        .collect();
+    let jit_samples: Vec<f64> = (0..repeats).map(|_| time_jit(steps, &make).0).collect();
+    let interpreted = median(interpreter_samples.clone());
+    let jitted = median(jit_samples.clone());
     let jit = time_jit(steps, &make).1;
     let mut reference = make();
     for _ in 0..steps {
@@ -163,11 +163,26 @@ fn compare(name: &str, steps: u64, repeats: usize, make: impl Fn() -> Cpu) {
 
     let mips = |seconds: f64| steps as f64 / seconds / 1e6;
     println!("{name}: {steps} steps, median of {repeats}");
+    let spread = |samples: &[f64]| {
+        let (low, high) = samples
+            .iter()
+            .fold((f64::MAX, 0.0_f64), |(lo, hi), &s| (lo.min(s), hi.max(s)));
+        if samples.len() > 1 {
+            format!(" ({:.1} to {:.1})", mips(high), mips(low))
+        } else {
+            String::new()
+        }
+    };
     println!(
-        "  interpreter  {interpreted:.3} s, {:.1} MIPS",
-        mips(interpreted)
+        "  interpreter  {interpreted:.3} s, {:.1} MIPS{}",
+        mips(interpreted),
+        spread(&interpreter_samples)
     );
-    println!("  jit          {jitted:.3} s, {:.1} MIPS", mips(jitted));
+    println!(
+        "  jit          {jitted:.3} s, {:.1} MIPS{}",
+        mips(jitted),
+        spread(&jit_samples)
+    );
     println!("  speedup      {:.2}x", interpreted / jitted);
     report(&jit.stats());
     assert!(

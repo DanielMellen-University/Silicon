@@ -226,6 +226,16 @@ fn lockstep(script: &[(u64, &str)], total: u64, chunk: u64, mut jit: Jit) -> Str
             start + chunk,
             found.join("; ")
         );
+        let disk = |cpu: &silicon::cpu::Cpu| {
+            let disk = cpu.disk.as_ref().unwrap();
+            (disk.read_count(), disk.status(), disk.interrupt_status())
+        };
+        assert_eq!(
+            disk(&cpu),
+            disk(&reference),
+            "disk at step {}",
+            start + chunk
+        );
         assert_eq!(got, want, "step {}", start + chunk);
     }
     String::from_utf8(want).unwrap()
@@ -263,6 +273,27 @@ fn tasks_switching_mid_run_leave_both_paths_in_the_same_state() {
         assert!(output.contains("spawned 2 (yield)"), "{output}");
         assert!(output.contains("killed 1"), "{output}");
         assert!(output.contains("back from fault"), "{output}");
+    }
+}
+
+#[test]
+fn disk_reads_mid_run_leave_both_paths_and_both_disks_in_the_same_state() {
+    let script = [
+        (40_000, "disk\n"),
+        (80_000, "read 1\n"),
+        (200_000, "cat 0\n"),
+        (260_000, "read 7\n"),
+        (380_000, "read 99\n"),
+        (440_000, "cat 3\n"),
+    ];
+    // The UART holds sixteen bytes until the host drains it after a chunk,
+    // so the long dumps need short chunks to finish in the step budget.
+    for chunk in [251, 499] {
+        let output = lockstep(&script, 520_000, chunk, Jit::new());
+        assert!(output.contains("sectors: 8"), "{output}");
+        assert!(output.contains("0000: 00 01 02 03"), "{output}");
+        assert!(output.contains("past the end"), "{output}");
+        assert!(output.contains("sector 3\n"), "{output}");
     }
 }
 

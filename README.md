@@ -2,11 +2,22 @@
 
 **Status: in development.**
 
-Silicon is a program written in Rust that pretends to be a 64-bit RISC-V computer, with a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. The goal is to boot a small operating system kernel written for it from scratch, first under a reference interpreter and later under a JIT that turns RISC-V code into x86-64 machine code.
+Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. It runs guest code two ways, on a reference interpreter and on a JIT that turns RISC-V code into x86-64 machine code, and checks that the two agree. It also boots a small kernel written for this machine, with a shell, tasks and a disk driver.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
 - [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [docs/demo.md](docs/demo.md) has the steps for recording a demo.
+
+## Contents
+
+- [Features](#features)
+- [Build and test](#build-and-test)
+- [Upstream RV64 tests](#upstream-rv64-tests)
+- [Tiny kernel](#tiny-kernel)
+- [Architecture](#architecture)
+- [Benchmarks](#benchmarks)
+- [Known limits](#known-limits)
 
 ## Build and test
 

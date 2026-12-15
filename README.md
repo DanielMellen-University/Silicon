@@ -440,6 +440,19 @@ Set `RISCV_PREFIX` if the cross assembler and linker use a different
 prefix, and `HOST_CC` to choose a different preprocessor. No RISC-V host,
 kernel or C library is needed.
 
+## Known limits
+
+- RV64IM only: no compressed, floating point, atomic or vector instructions.
+- Only machine and supervisor modes are used by the kernel; user mode exists
+  but has no user programs. There is no physical memory protection.
+- Sv39 has no TLB, and ASIDs are stored but ignored.
+- The JIT runs on x86-64 Linux only. Other targets build and interpret.
+- The kernel is single hart. Tasks run in supervisor mode, cannot block and
+  are limited to four slots including the console.
+- The disk driver only reads, polls instead of using interrupts, and has no
+  file system.
+- The UART is polled, and its receive buffer holds 16 bytes.
+
 ## License
 
 MIT

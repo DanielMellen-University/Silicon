@@ -320,7 +320,7 @@ fn each_timer_interrupt_lands_on_the_same_step() {
     }
 }
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 22] = [
     "help\n",
     "echo seeded\n",
     "uptime\n",
@@ -337,6 +337,10 @@ const COMMANDS: [&str; 18] = [
     "trace\n",
     "yield\n",
     "kill 1\n",
+    "disk\n",
+    "read 1\n",
+    "cat 0\n",
+    "read 99\n",
     "echp\u{8}o x\n",
     "nope\n",
 ];

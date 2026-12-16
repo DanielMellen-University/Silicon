@@ -5,5 +5,7 @@ edition = "2024"
 description = "A RISC-V RV64 emulator in Rust with a reference interpreter, a JIT to x86-64 and its own tiny kernel"
 license = "MIT"
 publish = false
+repository = "https://github.com/DanielMellen-University/Silicon"
+readme = "README.md"
 
 [dependencies]

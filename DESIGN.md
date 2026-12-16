@@ -40,7 +40,7 @@ The JIT and the kernel both depend on the interpreter passing riscv-tests first.
    - PLIC: external interrupt controller that devices report through.
    - UART: serial console for guest output and keyboard input.
    - Virtio block: a disk the guest reads and writes in sectors.
-5. **Own tiny kernel.** Starts in the emulator, sets up a stack, prints over the UART, handles traps and timer ticks, and turns on Sv39. Later it gets a minimal shell or task switching, and a disk driver.
+5. **Own tiny kernel.** Starts in the emulator, sets up a stack, prints over the UART, handles traps and timer ticks, and turns on Sv39. It has a shell, cooperative and timer-driven tasks, and a virtio disk driver.
 6. **JIT.** Translates straight-line blocks of RISC-V code into baseline x86-64 instructions written into executable memory. A block cache reuses translated blocks. The JIT leaves its code on branches, traps and device access, handing control back to the emulator.
 
 ## Dependencies

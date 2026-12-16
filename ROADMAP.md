@@ -20,7 +20,7 @@ Differential testing, and the kernel boots on the JIT.
 
 Done when the interpreter and JIT agree on registers, memory and CSRs across the test suite.
 
-## M4. Kernel features, docs and demo (stretch) (done)
+## M4. Kernel features, docs and demo (done)
 
 Kernel tasks or shell, kernel disk driver, docs and demo.
 

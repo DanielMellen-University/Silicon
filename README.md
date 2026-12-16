@@ -1,6 +1,6 @@
 # Silicon
 
-**Status: in development.**
+**Status: 1.0.0.** All planned features are built: the interpreter, devices, the JIT, differential testing and the kernel with its shell, tasks and disk driver.
 
 Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. It runs guest code two ways, on a reference interpreter and on a JIT that turns RISC-V code into x86-64 machine code, and checks that the two agree. It also boots a small kernel written for this machine, with a shell, tasks and a disk driver.
 

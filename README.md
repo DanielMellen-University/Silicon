@@ -59,6 +59,27 @@ cargo test
 runs them. It covers the interpreter, devices, paging, the JIT, differential
 testing and the kernel console, tasks, disk and JIT boot.
 
+## Use as a library
+
+Silicon is a library you use from its Git repository. Add it as a Git
+dependency in your `Cargo.toml`:
+
+```toml
+[dependencies]
+silicon = { git = "https://github.com/DanielMellen-University/Silicon", tag = "v1.0.0" }
+```
+
+A path dependency on a local clone works too. To run one instruction:
+
+```rust
+use silicon::cpu::Cpu;
+
+let mut cpu = Cpu::new(64, 0);
+cpu.memory.write(0, &0x02a0_0093_u32.to_le_bytes()).unwrap(); // addi x1, x0, 42
+cpu.step().unwrap();
+assert_eq!(cpu.reg(1), 42);
+```
+
 ## Architecture
 
 ```text

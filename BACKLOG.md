@@ -1,6 +1,6 @@
 # Silicon backlog
 
-Items are ranked from highest priority. Agents claim the lowest-numbered open item, one item per PR. Each PR is made of small working commits and is merged with a normal merge, never a squash.
+Items are ranked from highest priority. All 17 items are done.
 
 1. **Repo setup and design doc (done).** Cargo project, CI and this plain-English design doc of the interpreter, JIT, devices and kernel. Done when CI is green and the design doc explains the safety net.
 2. **Reference interpreter, RV64I and M (done).** Decodes and runs base integer, multiply and divide instructions, loads ELF files. Done when hand-written instruction tests match expected register values.

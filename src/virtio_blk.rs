@@ -6,7 +6,7 @@
 //! 16-byte header (`type`, reserved, `sector`), zero or more data buffers,
 //! and a one-byte status buffer the device fills in.
 //!
-//! This module is deliberately self-contained: it does not depend on the
+//! This module is self-contained: it does not depend on the
 //! CPU, CSR, trap, or paging code, and it operates on a plain guest-memory
 //! byte slice when processing the queue, so it can be unit tested alone.
 //!

@@ -1,13 +1,14 @@
 # Silicon
 
-**Status: in development.**
+**Status: 1.0.0.** All planned features are built: the interpreter, devices, the JIT, differential testing and the kernel with its shell, tasks and disk driver.
 
 Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. It runs guest code two ways, on a reference interpreter and on a JIT that turns RISC-V code into x86-64 machine code, and checks that the two agree. It also boots a small kernel written for this machine, with a shell, tasks and a disk driver.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features to build.
+- [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
 - [docs/demo.md](docs/demo.md) has the steps for recording a demo.
+- [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
 - [LICENSE](LICENSE) is the MIT license.
 
 ## Contents
@@ -15,10 +16,11 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 - [Try it](#try-it)
 - [Features](#features)
 - [Build and test](#build-and-test)
-- [Upstream RV64 tests](#upstream-rv64-tests)
-- [Tiny kernel](#tiny-kernel)
+- [Use as a library](#use-as-a-library)
 - [Architecture](#architecture)
+- [Tiny kernel](#tiny-kernel)
 - [Benchmarks](#benchmarks)
+- [Upstream RV64 tests](#upstream-rv64-tests)
 - [Known limits](#known-limits)
 
 ## Try it
@@ -43,7 +45,7 @@ rest, including `spawn`, `tasks`, `disk`, `read` and `cat`.
 
 ## Build and test
 
-You need Rust stable (edition 2024) and Git. Nothing else is needed for the
+You need Rust 1.88 or newer and Git. Nothing else is needed for the
 normal tests; the upstream RISC-V tests need a few more tools, see
 [below](#upstream-rv64-tests).
 
@@ -57,6 +59,27 @@ cargo test
 `cargo test` builds the library, the examples and the integration tests and
 runs them. It covers the interpreter, devices, paging, the JIT, differential
 testing and the kernel console, tasks, disk and JIT boot.
+
+## Use as a library
+
+Silicon is a library you use from its Git repository. Add it as a Git
+dependency in your `Cargo.toml`:
+
+```toml
+[dependencies]
+silicon = { git = "https://github.com/DanielMellen-University/Silicon" }
+```
+
+A path dependency on a local clone works too. To run one instruction:
+
+```rust
+use silicon::cpu::Cpu;
+
+let mut cpu = Cpu::new(64, 0);
+cpu.memory.write(0, &0x02a0_0093_u32.to_le_bytes()).unwrap(); // addi x1, x0, 42
+cpu.step().unwrap();
+assert_eq!(cpu.reg(1), 42);
+```
 
 ## Architecture
 
@@ -218,7 +241,7 @@ printf 'sleep 3\nticks\nvm\nprotect\nhalt\n' | cargo run --example kernel
 ```
 
 ```text
-Silicon tiny kernel 0.1.0
+Silicon tiny kernel 1.0.0
 Type help for commands.
 > sleep 3
 slept 3 ticks

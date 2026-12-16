@@ -29,7 +29,7 @@ printf 'help\ndisk\ncat 0\nread 1\nspawn\nspawn yield\nsleep 6\ntasks\ntrace\nki
 Expected output, shortened where `help` and `read 1` print long lists:
 
 ```text
-Silicon tiny kernel 0.1.0
+Silicon tiny kernel 1.0.0
 Type help for commands.
 > help
 commands:

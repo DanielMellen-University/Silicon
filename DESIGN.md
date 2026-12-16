@@ -40,12 +40,12 @@ The JIT and the kernel both depend on the interpreter passing riscv-tests first.
    - PLIC: external interrupt controller that devices report through.
    - UART: serial console for guest output and keyboard input.
    - Virtio block: a disk the guest reads and writes in sectors.
-5. **Own tiny kernel.** Starts in the emulator, sets up a stack, prints over the UART, handles traps and timer ticks, and turns on Sv39. Later it gets a minimal shell or task switching, and a disk driver.
+5. **Own tiny kernel.** Starts in the emulator, sets up a stack, prints over the UART, handles traps and timer ticks, and turns on Sv39. It has a shell, cooperative and timer-driven tasks, and a virtio disk driver.
 6. **JIT.** Translates straight-line blocks of RISC-V code into baseline x86-64 instructions written into executable memory. A block cache reuses translated blocks. The JIT leaves its code on branches, traps and device access, handing control back to the emulator.
 
 ## Dependencies
 
-- No dependency on the other portfolio projects.
+- No dependency on any other project.
 - Inside Silicon, the JIT and the kernel both depend on the reference interpreter passing riscv-tests first.
 
 ## Concepts to understand
@@ -58,6 +58,6 @@ The JIT and the kernel both depend on the interpreter passing riscv-tests first.
 
 ## Main risks
 
-- This is the most ambitious of the five portfolio projects: a new emulator, a JIT and a new kernel. The reference interpreter has to be solid before the other two grow.
+- Silicon combines a new emulator, a JIT and a new kernel. The reference interpreter is the check for the other two, so it is tested first and kept simple.
 - Writing executable memory for the JIT needs care in Rust. Keep that code in one small module with tests.
 - Virtio and the PLIC have fiddly specs. Test each device with a small guest program before the kernel uses it.

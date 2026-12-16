@@ -44,7 +44,7 @@ rest, including `spawn`, `tasks`, `disk`, `read` and `cat`.
 
 ## Build and test
 
-You need Rust stable (edition 2024) and Git. Nothing else is needed for the
+You need Rust 1.88 or newer and Git. Nothing else is needed for the
 normal tests; the upstream RISC-V tests need a few more tools, see
 [below](#upstream-rv64-tests).
 

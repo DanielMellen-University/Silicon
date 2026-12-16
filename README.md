@@ -67,7 +67,7 @@ dependency in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-silicon = { git = "https://github.com/DanielMellen-University/Silicon", tag = "v1.0.0" }
+silicon = { git = "https://github.com/DanielMellen-University/Silicon" }
 ```
 
 A path dependency on a local clone works too. To run one instruction:

@@ -5,8 +5,9 @@
 //! machine mode: it clears its `.bss`, sets up a stack, brings up the UART,
 //! builds Sv39 page tables, delegates exceptions to a supervisor trap
 //! handler and drops to supervisor mode with paging on. There it prints a
-//! boot banner and runs a line-based console over the serial port. [`Machine`] loads the kernel's ELF image into a [`Cpu`] and
-//! connects the UART to host byte queues.
+//! boot banner and runs a line-based console over the serial port.
+//! [`Machine`] loads the kernel's ELF image into a [`Cpu`] and connects the
+//! UART to host byte queues.
 //!
 //! The console is task 0. `spawn` starts up to three more tasks with
 //! their own stacks, and the machine trap handler switches between the live

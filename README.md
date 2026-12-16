@@ -17,10 +17,10 @@ Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, mem
 - [Features](#features)
 - [Build and test](#build-and-test)
 - [Use as a library](#use-as-a-library)
-- [Upstream RV64 tests](#upstream-rv64-tests)
 - [Architecture](#architecture)
 - [Tiny kernel](#tiny-kernel)
 - [Benchmarks](#benchmarks)
+- [Upstream RV64 tests](#upstream-rv64-tests)
 - [Known limits](#known-limits)
 
 ## Try it

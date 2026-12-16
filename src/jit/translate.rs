@@ -5,7 +5,7 @@
 //! JIT leaves to the interpreter: divides, system and CSR instructions,
 //! `fence.i`, and anything illegal. The generated code follows the
 //! [`BlockFn`](super::exec) contract: `rdi` points at the guest
-//! registers, `rsi` at the run's [`Context`](super::Context), and `rax`
+//! registers, `rsi` at the run's `Context`, and `rax`
 //! returns the number of retired instructions. Every way out writes the
 //! next guest PC and an [`Exit`] reason into the context.
 //!
@@ -23,7 +23,7 @@ use super::x86::{Alu, Cond, Emitter, Jump, Reg, Shift};
 /// Longest block the JIT translates, in instructions.
 pub const MAX_BLOCK: usize = 64;
 
-/// Byte offsets of the [`Context`](super::Context) fields that translated
+/// Byte offsets of the `Context` fields that translated
 /// code reads and writes.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {

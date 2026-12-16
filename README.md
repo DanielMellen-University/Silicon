@@ -218,7 +218,7 @@ printf 'sleep 3\nticks\nvm\nprotect\nhalt\n' | cargo run --example kernel
 ```
 
 ```text
-Silicon tiny kernel 0.1.0
+Silicon tiny kernel 1.0.0
 Type help for commands.
 > sleep 3
 slept 3 ticks

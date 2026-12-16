@@ -10,5 +10,6 @@ readme = "README.md"
 keywords = ["risc-v", "emulator", "jit", "rv64", "kernel"]
 categories = ["emulators", "development-tools"]
 rust-version = "1.88"
+include = ["src/**", "examples/**", "tests/**", "docs/**", "README.md", "LICENSE", "DESIGN.md", "ROADMAP.md", "BACKLOG.md", "Cargo.toml", "Cargo.lock"]
 
 [dependencies]

@@ -39,6 +39,14 @@ The guest reports an eight-sector virtio disk, reads the text in sector 0 and ha
 
 To keep the shell open, run `cargo run --release --example kernel` in a terminal. Type `help` for commands, then `halt` to stop the guest or press Ctrl-D to leave the host runner.
 
+On x86-64 Linux, run the same guest through the JIT:
+
+```sh
+printf 'disk\ncat 0\nhalt\n' | cargo run --quiet --release --example kernel -- --jit --stats
+```
+
+Guest output goes to stdout. The host prints the JIT counters separately on stderr.
+
 ## Features
 
 - RV64IM interpreter with `FENCE.I`, static ELF loading and traps reported to the caller or delivered to guest handlers.

@@ -135,26 +135,7 @@ The [disk walkthrough](docs/KERNEL.md#disk) shows the virtio handshake and what 
 
 The [task walkthrough](docs/KERNEL.md#tasks) follows the four slots, round-robin scheduler and timer-driven context switch.
 
-### Boot the kernel on the JIT
-
-Add `--jit` to run the same kernel through the JIT, and `--stats` to see
-on stderr how much of it ran as native code:
-
-```sh
-cargo run --example kernel -- --jit --stats
-printf 'sleep 3\nticks\nhalt\n' | cargo run --example kernel -- --jit
-```
-
-From Rust, `Machine::boot_jit()` is `Machine::boot()` with `run` taking its
-steps on the JIT, and `Machine::jit_stats()` returns the counters. The
-output is the same bytes, the timer interrupts land on the same
-instructions and every register, CSR and RAM word matches after each chunk
-of steps the tests try. `Jit::run_watched` is what makes that exact: it hands
-control back before each interpreted step and between blocks, so the host
-queues a key and notices the idle poll or halt loop at the same step as the
-interpreter loop does. `tests/kernel_jit.rs` checks the boot message,
-timer ticks, every console command, typed input and the state after every
-chunk on both paths, including runs with a tiny block cache.
+[Booting through the JIT](docs/KERNEL.md#boot-the-kernel-on-the-jit) explains the watched loop and how the runner preserves UART timing.
 
 ## JIT
 

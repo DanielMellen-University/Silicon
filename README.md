@@ -58,20 +58,14 @@ Guest output goes to stdout. The host prints the JIT counters separately on stde
 
 ## Build and test
 
-You need Rust 1.88 or newer and Git. Nothing else is needed for the
-normal tests; the upstream RISC-V tests need a few more tools, see
-[below](#upstream-rv64-tests).
+From the repository root on x86-64 Linux:
 
 ```sh
-git clone https://github.com/DanielMellen-University/Silicon.git
-cd Silicon
-cargo build
-cargo test
+cargo build --locked
+cargo test --locked
 ```
 
-`cargo test` builds the library, the examples and the integration tests and
-runs them. It covers the interpreter, devices, paging, the JIT, differential
-testing and the kernel console, tasks, disk and JIT boot.
+The default suite covers the interpreter, paging, devices, the JIT and kernel behavior. The native-step assertions in the differential suite make this full recipe Linux x86-64 specific. Other hosts can build the interpreter path; running with `--jit` there does not produce native blocks. The [upstream RV64 tests](#upstream-rv64-tests) need cross binutils.
 
 ## Use as a library
 

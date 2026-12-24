@@ -37,6 +37,8 @@ printf 'disk\ncat 0\nhalt\n' | cargo run --quiet --release --example kernel
 
 The guest reports an eight-sector virtio disk, reads the text in sector 0 and halts. It uses the built-in demo disk, not a host disk image.
 
+To keep the shell open, run `cargo run --release --example kernel` in a terminal. Type `help` for commands, then `halt` to stop the guest or press Ctrl-D to leave the host runner.
+
 ## Features
 
 - RV64IM interpreter with `FENCE.I`, static ELF loading and traps reported to the caller or delivered to guest handlers.

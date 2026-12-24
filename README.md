@@ -4,7 +4,7 @@
 
 Silicon is a 64-bit RISC-V emulator in Rust. It boots a small kernel built in this repository, with a serial shell, timer-driven tasks and an eight-sector demo disk.
 
-There are two ways to run the same guest: a reference interpreter and an x86-64 Linux JIT. Differential tests compare guest state so the interpreter can catch mistakes in the faster path.
+There are two ways to run the same guest: a reference interpreter and an x86-64 Linux JIT. Differential tests compare guest state so the interpreter can catch mistakes in translated code.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.
@@ -155,16 +155,11 @@ Linux CI builds and runs 68 pinned upstream integer and multiply tests. The [rep
 
 ## Known limits
 
-- RV64IM only: no compressed, floating point, atomic or vector instructions.
-- Only machine and supervisor modes are used by the kernel; user mode exists
-  but has no user programs. There is no physical memory protection.
-- Sv39 has no TLB, and ASIDs are stored but ignored.
-- The JIT runs on x86-64 Linux only. Other targets build and interpret.
-- The kernel is single hart. Tasks run in supervisor mode, cannot block and
-  are limited to four slots including the console.
-- The disk driver only reads, polls instead of using interrupts, and has no
-  file system.
-- The UART is polled, and its receive buffer holds 16 bytes.
+- RV64IM only. There are no compressed, floating-point, atomic or vector instructions.
+- The kernel runs on a single hart with up to four tasks including the console. It does not run user-space applications.
+- Sv39 walks page tables without a TLB, and physical memory protection is not implemented.
+- The UART is polled. The guest disk driver reads sectors but does not write them or mount a filesystem.
+- Native JIT execution and the full native-step checks require x86-64 Linux. Other hosts use the interpreter fallback.
 
 ## License
 

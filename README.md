@@ -1,8 +1,8 @@
 # Silicon
 
-**Status: 1.0.0.** All planned features are built: the interpreter, devices, the JIT, differential testing and the kernel with its shell, tasks and disk driver.
+Silicon is a 64-bit RISC-V emulator in Rust. It boots a small kernel built in this repository, with a serial shell, timer-driven tasks and an eight-sector demo disk.
 
-Silicon is an emulator, written in Rust, of a 64-bit RISC-V computer: a CPU, memory with page tables, a timer, interrupts, a serial port and a disk. It runs guest code two ways, on a reference interpreter and on a JIT that turns RISC-V code into x86-64 machine code, and checks that the two agree. It also boots a small kernel written for this machine, with a shell, tasks and a disk driver.
+There are two ways to run the same guest: a reference interpreter and an x86-64 Linux JIT. Differential tests compare guest state so the interpreter can catch mistakes in the faster path.
 
 - [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
 - [ROADMAP.md](ROADMAP.md) lists the milestones.

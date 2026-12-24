@@ -1,5 +1,7 @@
 # Silicon
 
+[![Rust CI](https://github.com/DanielMellen-University/Silicon/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/DanielMellen-University/Silicon/actions/workflows/rust.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Silicon is a 64-bit RISC-V emulator in Rust. It boots a small kernel built in this repository, with a serial shell, timer-driven tasks and an eight-sector demo disk.
 
 There are two ways to run the same guest: a reference interpreter and an x86-64 Linux JIT. Differential tests compare guest state so the interpreter can catch mistakes in the faster path.

@@ -6,25 +6,6 @@ Silicon is a 64-bit RISC-V emulator in Rust. It boots a small kernel built in th
 
 There are two ways to run the same guest: a reference interpreter and an x86-64 Linux JIT. Differential tests compare guest state so the interpreter can catch mistakes in translated code.
 
-- [DESIGN.md](DESIGN.md) explains the locked decisions, the safety net and how the pieces fit together.
-- [ROADMAP.md](ROADMAP.md) lists the milestones.
-- [BACKLOG.md](BACKLOG.md) is the ranked list of features, all done.
-- [docs/demo.md](docs/demo.md) has the steps for recording a demo.
-- [CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
-- [LICENSE](LICENSE) is the MIT license.
-
-## Contents
-
-- [Try it](#try-it)
-- [Features](#features)
-- [Build and test](#build-and-test)
-- [Use as a library](#use-as-a-library)
-- [Architecture](#architecture)
-- [Tiny kernel](#tiny-kernel)
-- [Benchmarks](#benchmarks)
-- [Upstream RV64 tests](#upstream-rv64-tests)
-- [Known limits](#known-limits)
-
 ## Try it
 
 On x86-64 Linux, install Git and Rust 1.88 or newer. No RISC-V toolchain is needed to boot the bundled guest.
@@ -161,6 +142,12 @@ Linux CI builds and runs 68 pinned upstream integer and multiply tests. The [rep
 - The UART is polled. The guest disk driver reads sectors but does not write them or mount a filesystem.
 - Native JIT execution and the full native-step checks require x86-64 Linux. Other hosts use the interpreter fallback.
 
+## More detail
+
+- [Design decisions](DESIGN.md), [roadmap](ROADMAP.md) and [backlog](BACKLOG.md)
+- [Guest kernel guide](docs/KERNEL.md) and [demo recording](docs/demo.md)
+- [Version history](CHANGELOG.md)
+
 ## License
 
-MIT
+[MIT](LICENSE)

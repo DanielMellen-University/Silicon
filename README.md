@@ -104,14 +104,12 @@ flowchart TD
     Verify -.-> JIT
 ```
 
-- `src/cpu.rs` is the interpreter and the machine state. `src/memory.rs`,
-  `src/elf.rs`, `src/clint.rs`, `src/plic.rs`, `src/uart.rs` and
-  `src/virtio_blk.rs` are RAM, the loader and the devices.
-- `src/jit/` translates blocks, encodes x86-64 and runs the code from
-  memory mapped with `mmap`.
-- `src/difftest.rs` runs one guest on both paths and compares state.
-- `src/asm.rs` is the assembler, and `src/kernel.rs` builds the kernel
-  image and the host runner that boots it.
+| Part | Code |
+| --- | --- |
+| CPU, address translation and ELF loading | [CPU](src/cpu.rs), [Sv39 walk](src/cpu/mmu.rs), [ELF loader](src/elf.rs) |
+| Devices | [CLINT](src/clint.rs), [PLIC](src/plic.rs), [UART](src/uart.rs), [virtio block](src/virtio_blk.rs) |
+| Native path and comparison | [JIT](src/jit/mod.rs), [differential runner](src/difftest.rs) |
+| Guest and terminal example | [assembler](src/asm.rs), [kernel and Machine](src/kernel.rs), [terminal runner](examples/kernel.rs) |
 
 ## Reference interpreter
 

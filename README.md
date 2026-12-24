@@ -90,25 +90,18 @@ assert_eq!(cpu.reg(1), 42);
 
 ## Architecture
 
-```text
-            +------------------------------+
- host  ---> | kernel::Machine              |  UART queues in and out
-            +------------------------------+
-              |                        |
-   +-------------------+     +---------------------+
-   | cpu::Cpu          |     | jit::Jit            |
-   | interpreter       |     | RV64 blocks to      |
-   | step_hart         |     | x86-64, block cache |
-   +-------------------+     +---------------------+
-              |                        |
-   +-----------------------------------------------+
-   | guest RAM, Sv39 page tables                   |
-   | CLINT, PLIC, UART, virtio block disk          |
-   +-----------------------------------------------+
-              |
-   +-----------------------------------------------+
-   | kernel image from src/kernel.rs (assembler)   |
-   +-----------------------------------------------+
+```mermaid
+flowchart TD
+    Kernel["In-repo assembler builds guest kernel ELF"] --> Machine["Machine loads guest and drives the serial console"]
+    Host["Terminal input and output"] <--> Machine
+    Machine --> CPU["CPU: reference interpreter"]
+    Machine --> JIT["x86-64 Linux JIT: translate and cache blocks"]
+    JIT -->|"Fallback or device access"| CPU
+    CPU --> State["Guest registers, RAM and Sv39 page tables"]
+    JIT --> State
+    CPU <--> Devices["CLINT, PLIC, UART, virtio block"]
+    Verify["Differential tests run and compare both paths"] -.-> CPU
+    Verify -.-> JIT
 ```
 
 - `src/cpu.rs` is the interpreter and the machine state. `src/memory.rs`,

@@ -151,31 +151,7 @@ The [translator reference](docs/JIT.md) covers block formation, exits, cache inv
 
 ## Upstream RV64 tests
 
-CI runs the 55 `rv64ui` and 13 `rv64um` assembly files from the pinned
-[riscv-tests](https://github.com/riscv-software-src/riscv-tests) revision.
-The upstream instructions and assertions are unchanged. Our small test
-environment replaces the privileged bootstrap and signaling with a checked
-guest exit, so these tests do not cover privileged modes or virtual memory.
-Each test also runs on both the interpreter and the JIT, and the run fails
-if the JIT's state differs from the interpreter's after any chunk of steps.
-
-To reproduce on Linux, install Rust stable, Git, a C preprocessor (`cc`),
-and `binutils-riscv64-linux-gnu` on Debian or Ubuntu. From this repository:
-
-```sh
-upstream=$(mktemp -d)
-git init "$upstream"
-git -C "$upstream" fetch --depth=1 https://github.com/riscv-software-src/riscv-tests.git "$(cat tests/riscv/upstream-revision)"
-git -C "$upstream" checkout --detach FETCH_HEAD
-tests/riscv/run.sh "$upstream"
-```
-
-The script builds each test with the cross assembler and linker, runs it on
-both paths and prints `Passed: 68; failed: 0` when all pass.
-
-Set `RISCV_PREFIX` if the cross assembler and linker use a different
-prefix, and `HOST_CC` to choose a different preprocessor. No RISC-V host,
-kernel or C library is needed.
+Linux CI builds and runs 68 pinned upstream integer and multiply tests. The [reproduction steps](docs/TESTING.md#upstream-rv64-tests) explain the cross tools and test shim. This suite is not a test of privileged modes or Sv39.
 
 ## Known limits
 

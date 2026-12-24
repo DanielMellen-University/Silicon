@@ -49,12 +49,12 @@ Guest output goes to stdout. The host prints the JIT counters separately on stde
 
 ## Features
 
-- RV64IM interpreter with `FENCE.I`, static ELF loading and traps reported to the caller or delivered to guest handlers.
-- Machine and supervisor privilege modes, control registers, trap delegation and Sv39 paging with 4 KiB, 2 MiB and 1 GiB pages.
-- Devices on the QEMU `virt` layout: CLINT timer, PLIC, 16550 UART and a virtio block disk.
-- Baseline JIT to x86-64 on Linux with a block cache, checked against the interpreter by differential testing on random programs and the upstream riscv-tests.
-- A kernel written in RISC-V assembly with the in-repo assembler: Sv39, traps, timer ticks, a shell, cooperative and timer-driven tasks, and a virtio disk driver.
-- No dependencies outside the Rust standard library.
+- RV64IM integer and multiply/divide instructions, `FENCE.I`, and a static ELF loader.
+- Machine and supervisor trap handling, control registers and Sv39 page tables.
+- A CLINT timer, PLIC, 16550 serial port and virtio block device on a QEMU `virt`-style address map.
+- An x86-64 Linux JIT for supported blocks, with an interpreter fallback for the rest.
+- A bundled guest kernel with a shell, timer-driven tasks and a read-only disk driver.
+- No third-party Rust crate dependencies.
 
 ## Build and test
 

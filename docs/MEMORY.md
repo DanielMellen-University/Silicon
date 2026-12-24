@@ -15,3 +15,19 @@ than faulting when they are clear. There is no TLB: each access reads the
 tables from RAM, so `sfence.vma` only checks privilege (it is illegal in
 user mode, and in supervisor mode when `mstatus.TVM` is set). ASIDs are
 stored but have no effect. Only Bare and Sv39 modes are accepted.
+
+## Devices
+
+The CPU decodes these physical addresses to devices instead of RAM, using
+the QEMU `virt` layout:
+
+| Device | Base | PLIC source | Access |
+| --- | --- | --- | --- |
+| CLINT | `0x0200_0000` | none | 32 and 64 bit |
+| PLIC | `0x0c00_0000` | none | 32 bit |
+| UART (16550) | `0x1000_0000` | 10 | 8 bit |
+| Virtio block disk | `0x1000_1000` | 1 | 32 bit |
+
+The disk is optional: attach one with `Cpu::with_disk`. When the guest
+writes `QueueNotify`, the device runs its virtqueue against guest RAM.
+`mtime` ticks once per retired instruction.

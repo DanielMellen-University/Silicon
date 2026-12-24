@@ -125,19 +125,7 @@ The [memory reference](docs/MEMORY.md) explains page sizes, permission checks, p
 
 ## Devices
 
-The CPU decodes these physical addresses to devices instead of RAM, using
-the QEMU `virt` layout:
-
-| Device | Base | PLIC source | Access |
-| --- | --- | --- | --- |
-| CLINT | `0x0200_0000` | none | 32 and 64 bit |
-| PLIC | `0x0c00_0000` | none | 32 bit |
-| UART (16550) | `0x1000_0000` | 10 | 8 bit |
-| Virtio block disk | `0x1000_1000` | 1 | 32 bit |
-
-The disk is optional: attach one with `Cpu::with_disk`. When the guest
-writes `QueueNotify`, the device runs its virtqueue against guest RAM.
-`mtime` ticks once per retired instruction.
+See the [device map](docs/MEMORY.md#devices) for addresses, access widths, interrupt sources and disk attachment.
 
 ## Tiny kernel
 

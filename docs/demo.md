@@ -5,6 +5,16 @@ the disk and the JIT. Everything below was run on x86-64 Linux with Rust
 stable. Output that depends on timing, such as task counters and trace
 order, can differ from run to run.
 
+## Short session shown in the README
+
+The screenshot and [terminal cast](silicon-guest-demo.cast) record the bundled guest on the JIT on x86-64 Linux. The input is synthetic and uses the built-in demo disk only.
+
+```sh
+printf 'disk\ncat 0\nsleep 3\nticks\nhalt\n' | cargo run --quiet --release --example kernel -- --jit --stats
+```
+
+The terminal capture used the same commands interactively. The JIT counts describe execution in that session, not a speed benchmark.
+
 ## Before recording
 
 ```sh
@@ -120,8 +130,7 @@ asciinema rec demo.cast
 asciinema play demo.cast
 ```
 
-To share it, upload `demo.cast` with `asciinema upload demo.cast`, or
-convert it to a GIF with `agg demo.cast demo.gif`.
+Keep captures local unless you mean to publish them. Convert one to a GIF locally with `agg demo.cast demo.gif`.
 
 ## Recording with a terminal recorder
 

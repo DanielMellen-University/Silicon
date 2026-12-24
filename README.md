@@ -28,6 +28,10 @@ printf 'disk\ncat 0\nhalt\n' | cargo run --quiet --release --example kernel -- -
 
 Guest output goes to stdout. The host prints the JIT counters separately on stderr.
 
+![Silicon guest shell reading the built-in disk, printing timer ticks and halting on the JIT](docs/silicon-guest-demo.png)
+
+The screenshot is a real run of the bundled guest. [Replay the terminal capture](docs/silicon-guest-demo.cast) or see [how it was recorded](docs/demo.md#short-session-shown-in-the-readme).
+
 ## Features
 
 - RV64IM integer and multiply/divide instructions, `FENCE.I`, and a static ELF loader.

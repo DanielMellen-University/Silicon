@@ -117,18 +117,7 @@ The [interpreter reference](docs/INTERPRETER.md) covers ELF loading, call and br
 
 ## Privilege and synchronous traps
 
-A hart starts in machine mode. Use `Cpu::step_hart` to route synchronous
-exceptions into guest handlers and inspect whether an instruction retired
-or took an exception. The supported machine/supervisor control registers
-cover status, trap vectors, exception PC/cause/value, scratch registers and
-exception delegation. Guests can enter lower privilege modes and return
-with `mret` or `sret`.
-
-`Cpu::step` still reports a raw trap to the caller, which the upstream test
-runner uses for its exit convention. Physical memory protection is not
-implemented. The mode/CSR and trap behavior follows the
-[RISC-V privileged architecture](https://docs.riscv.org/reference/isa/priv/priv-index.html)
-for the supported subset.
+See [privilege and synchronous traps](docs/INTERPRETER.md#privilege-and-synchronous-traps) for control registers, guest trap routing and what is not implemented.
 
 ## Sv39 paging
 

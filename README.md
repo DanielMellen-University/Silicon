@@ -92,21 +92,10 @@ flowchart TD
 | Native path and comparison | [JIT](src/jit/mod.rs), [differential runner](src/difftest.rs) |
 | Guest and terminal example | [assembler](src/asm.rs), [kernel and Machine](src/kernel.rs), [terminal runner](examples/kernel.rs) |
 
-## Reference interpreter
+## CPU and memory notes
 
-The [interpreter reference](docs/INTERPRETER.md) covers ELF loading, call and break traps, the instruction subset and alignment.
-
-## Privilege and synchronous traps
-
-See [privilege and synchronous traps](docs/INTERPRETER.md#privilege-and-synchronous-traps) for control registers, guest trap routing and what is not implemented.
-
-## Sv39 paging
-
-The [memory reference](docs/MEMORY.md) explains page sizes, permission checks, page faults and the lack of a TLB.
-
-## Devices
-
-See the [device map](docs/MEMORY.md#devices) for addresses, access widths, interrupt sources and disk attachment.
+- [Interpreter and privilege](docs/INTERPRETER.md): static ELF loading, control registers and guest traps.
+- [Paging and devices](docs/MEMORY.md): Sv39 permissions, page faults, and the CLINT, PLIC, UART and disk address map.
 
 ## Tiny kernel
 

@@ -131,47 +131,7 @@ See the [device map](docs/MEMORY.md#devices) for addresses, access widths, inter
 
 [Boot, paging and serial commands](docs/KERNEL.md) are documented separately. The kernel is assembled by Silicon itself; it does not need a RISC-V compiler.
 
-### Disk
-
-Every `kernel::Machine` boots with `kernel::demo_disk()` on the virtio bus,
-eight sectors: a short text in sector 0, the bytes 0 to 255 twice in sector 1
-and `sector N` at the start of each of the rest. `Machine::boot_with_disk`
-takes any other `VirtioBlk`.
-
-The kernel's driver does the full virtio-mmio handshake the first time a disk
-command runs. It checks the magic value, version and device id, resets the
-device, sets `ACKNOWLEDGE` and `DRIVER`, takes the block size feature out of
-what the device offers and checks that `FEATURES_OK` stuck. It then sets up
-queue 0 with eight entries in a page of its own (descriptor table, available
-ring, used ring), turns on `DRIVER_OK` and reads the capacity from config
-space. A read is a three descriptor chain: the request header, the 512 byte
-buffer the device writes, and a status byte. The driver publishes the head in
-the available ring, writes the queue notify register, polls the used ring,
-acknowledges the interrupt status and checks the status byte. The PLIC is not
-involved.
-
-```text
-> disk
-disk: virtio block device
-features: 0x40
-sectors: 8
-> cat 0
-Silicon demo disk
-This sector was read by the kernel's virtio block driver.
-> read 0
-sector 0:
-0000: 53 69 6c 69 63 6f 6e 20 64 65 6d 6f 20 64 69 73 |Silicon demo dis|
-0010: 6b 0a 54 68 69 73 20 73 65 63 74 6f 72 20 77 61 |k.This sector wa|
-0020: 73 20 72 65 61 64 20 62 79 20 74 68 65 20 6b 65 |s read by the ke|
-...
-```
-
-`read` and `cat` refuse a missing or malformed number and a sector past the
-end of the disk before they touch the device. With no disk on the bus the first
-register read faults, the trap handler skips it and the command says
-`read failed`. `tests/kernel_disk.rs` checks the printed bytes against the
-disk image, and `tests/kernel_jit.rs` runs the same commands on both paths
-and compares the guest and the disk after every chunk of steps.
+The [disk walkthrough](docs/KERNEL.md#disk) shows the virtio handshake and what `disk`, `read` and `cat` do.
 
 ### Tasks
 

@@ -27,14 +27,15 @@ There are two ways to run the same guest: a reference interpreter and an x86-64 
 
 ## Try it
 
+On x86-64 Linux, install Git and Rust 1.88 or newer. No RISC-V toolchain is needed to boot the bundled guest.
+
 ```sh
-cargo run --release --example kernel        # boot the kernel, type commands, Ctrl-D leaves
-printf 'disk\ncat 0\nhalt\n' | cargo run --release --example kernel
-cargo run --release --example kernel -- --jit
+git clone https://github.com/DanielMellen-University/Silicon.git
+cd Silicon
+printf 'disk\ncat 0\nhalt\n' | cargo run --quiet --release --example kernel
 ```
 
-The shell answers `help`, and the [command table](#tiny-kernel) lists the
-rest, including `spawn`, `tasks`, `disk`, `read` and `cat`.
+The guest reports an eight-sector virtio disk, reads the text in sector 0 and halts. It uses the built-in demo disk, not a host disk image.
 
 ## Features
 

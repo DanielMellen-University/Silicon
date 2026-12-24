@@ -133,48 +133,7 @@ See the [device map](docs/MEMORY.md#devices) for addresses, access widths, inter
 
 The [disk walkthrough](docs/KERNEL.md#disk) shows the virtio handshake and what `disk`, `read` and `cat` do.
 
-### Tasks
-
-The console is task 0. `spawn` adds up to three more, each with its own
-4 KiB stack. A `spin` task counts in a loop and never gives up the CPU. A
-`yield` task counts once and then asks to be switched out, so it counts once
-per turn.
-
-Every switch happens in the machine trap handler. A timer tick or the
-`yield` command, which raises a machine software interrupt through the
-CLINT's `msip` register, enters it. `task_switch` saves `ra`, `s0` to
-`s11` and four CSRs on the old task's stack, stores `sp`, takes the next
-live slot in round-robin order and loads that task's `sp` and context. The
-trap frame the handler already pushed holds the rest of the registers, and a
-new task starts from a hand-built context and frame. Tasks run in supervisor
-mode and the console is switched out like any other task, so `sleep`
-keeps counting ticks while the others run.
-
-```text
-> spawn
-spawned 1 (spin)
-> spawn yield
-spawned 2 (yield)
-> sleep 6
-slept 6 ticks
-> tasks
-tasks:
-  0 shell running runs 4 count 0
-  1 spin ready runs 3 count 4879
-  2 yield ready runs 3 count 3
-> trace
-trace: 1 2 0 1 2 0 1 2 0
-```
-
-`tests/kernel_tasks.rs` drives this from Rust, and `tests/kernel_jit.rs`
-runs the same task scripts on both paths and compares state after every
-chunk of steps.
-
-On a terminal, keys go straight to the kernel and Ctrl-D leaves.
-[docs/demo.md](docs/demo.md) walks through a recorded demo.
-`kernel::Machine` does the same from Rust: `send` types bytes, `run`
-steps until the kernel waits for input or halts, and `take_output` returns
-what it printed. `tests/kernel_console.rs` drives the console this way.
+The [task walkthrough](docs/KERNEL.md#tasks) follows the four slots, round-robin scheduler and timer-driven context switch.
 
 ### Boot the kernel on the JIT
 

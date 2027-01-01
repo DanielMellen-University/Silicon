@@ -137,7 +137,7 @@ Linux CI builds and runs 68 pinned upstream integer and multiply tests. The [rep
 
 ## More detail
 
-- [Design decisions](DESIGN.md), [roadmap](ROADMAP.md) and [backlog](BACKLOG.md)
+- [Design decisions](DESIGN.md) and [roadmap](ROADMAP.md)
 - [Guest kernel guide](docs/KERNEL.md) and [demo recording](docs/demo.md)
 - [Version history](CHANGELOG.md)
 

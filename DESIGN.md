@@ -19,7 +19,7 @@ It runs code two ways. An interpreter decodes one instruction and runs it. A JIT
 | Safety net | A small reference interpreter that passes the official riscv-tests. The JIT is checked against it by differential testing, and the kernel can be debugged on the interpreter. |
 | JIT code | Baseline x86-64 only, SSE2 at most, because battlestation's CPU has no AVX |
 
-These decisions only change if Daniel changes them. The order of backlog items can change.
+These decisions only change if Daniel changes them.
 
 ## The safety net
 
